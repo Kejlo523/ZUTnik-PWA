@@ -3,6 +3,10 @@ import {
   mapCourseTests,
   mapCreditSummary,
   mapFinanceRecords,
+  academicTermDates,
+  mapGradeSection,
+  mapGradeDistribution,
+  selectGradeTerms,
   mapGrades,
   mapInfoPayload,
   mapNewsItems,
@@ -197,64 +201,63 @@ test('keeps account-level grades scoped to selected terms', () => {
   assert.deepEqual(grades, []);
 });
 
-test('normalizes finance balance signs', () => {
+test('uses confirmed ZUT settlement math, account remittances and object currencies', () => {
+  const payments = Array.from({ length: 3 }, (_, i) => ({
+    id: String(i), description: { pl: 'Rata za powtarzanie' },
+    saldo_amount: '-139.00', total_amount: '1.00',
+    currency: { id: 'PLN', name: { pl: 'PLN' } }, payment_deadline: '2026-11-30',
+    account_number: '1234567890',
+  }));
   const records = mapFinanceRecords([
-    {
-      id: '1',
-      description: { pl: 'Czesne' },
-      saldo_amount: '250.00',
-      total_amount: '500.00',
-      currency: 'PLN',
-      payment_deadline: '2026-05-31',
-      account_number: '1234567890',
-    },
-    {
-      id: '2',
-      description: { pl: 'Nadplata' },
-      saldo_amount: '20.00',
-      state: 'overpaid',
-      total_amount: '20.00',
-    },
-    {
-      id: '3',
-      description: { pl: 'Rozliczone' },
-      saldo_amount: '10.00',
-      state: 'paid',
-      total_amount: '10.00',
-    },
-  ]);
+    ...payments,
+    { total_amount: '10', saldo_amount: '10', currency: 'PLN' },
+    { total_amount: '20', saldo_amount: '25', currency: 'PLN' },
+    { total_amount: '30', saldo_amount: null, currency: 'PLN' },
+  ], [{ description: { pl: 'Wpłata' }, amount: '160.00', remaining: '4.20', date: '2026-11-15', currency: { id: 'EUR' } }]);
 
-  assert.equal(records[0].balanceValue, -250);
-  assert.equal(records[1].balanceValue, 20);
-  assert.equal(records[2].balanceValue, 0);
+  assert.deepEqual(records.slice(0, 3).map((record) => record.amountText), ['140.00', '140.00', '140.00']);
+  assert.equal(records.slice(0, 3).reduce((sum, record) => sum + record.amountValue, 0), 420);
+  assert.equal(records[0].currency, 'PLN');
+  assert.equal(records[0].paidValue, 0);
+  assert.deepEqual(records.slice(3).map((record) => record.status), ['paid', 'overpaid', 'unknown', 'overpaid']);
+  assert.equal(records[4].balanceValue, 5);
+  assert.equal(records[6].currency, 'EUR');
+  assert.equal(records[6].paidValue, 160);
+  assert.equal(records[6].balanceValue, 4.2);
+  assert.equal(records[6].paidDateText, '2026-11-15');
+  assert.throws(() => mapFinanceRecords({ error: 'down' }), /Invalid USOS finance response/);
 });
 
-test('maps Android-style user payment records', () => {
-  const records = mapFinanceRecords([
-    {
-      id: '1',
-      name: { pl: 'Opłata semestralna' },
-      amount: '125.50',
-      due_date: '2026-07-15',
-      status: 'unpaid',
-      is_paid: false,
-    },
-    {
-      id: '2',
-      title: 'Rozliczone',
-      amount: '50',
-      status: 'paid',
-      is_paid: true,
-    },
-  ]);
+test('separates repeated courses by semester, including a late archive grade and an ungraded current enrolment', () => {
+  const terms = [
+    { id: 'old', start_date: '2026-03-01', finish_date: '2026-10-15' },
+    { id: 'current', start_date: '2026-10-01', finish_date: '2027-02-28' },
+    { id: 'future', start_date: '2027-03-01', finish_date: '2027-09-30' },
+  ].map(academicTermDates);
+  const { current, previous } = selectGradeTerms(terms, '2026-10-03');
+  const courses = { course_editions: {
+    old: [{ course_id: 'repeat', course_name: { pl: 'Algorytmy' } }],
+    current: [{ course_id: 'repeat', course_name: { pl: 'Algorytmy' } }],
+  } };
+  const grades = {
+    old: { repeat: { course_grades: [{ value_symbol: '3.5', date_modified: '2026-10-03', exam_id: 12 }] } },
+    current: {},
+  };
+  assert.equal(current.id, 'current');
+  assert.equal(previous.id, 'old');
+  assert.deepEqual(mapGradeSection(current, courses, {}, grades).grades, []);
+  assert.deepEqual(mapGradeSection(current, courses, {}, grades).courses, [{ id: 'repeat', name: 'Algorytmy' }]);
+  assert.equal(mapGradeSection(previous, courses, {}, grades).grades[0].grade, '3.5');
+  assert.equal(mapGradeSection(previous, courses, {}, grades).grades[0].examId, '12');
+});
 
-  assert.equal(records[0].title, 'Opłata semestralna');
-  assert.equal(records[0].dueDateText, '2026-07-15');
-  assert.equal(records[0].amountValue, 125.5);
-  assert.equal(records[0].paidValue, 0);
-  assert.equal(records[0].balanceValue, -125.5);
-  assert.equal(records[1].paidValue, 50);
-  assert.equal(records[1].balanceValue, 0);
+test('keeps zero and fractional percentages from exam reports', () => {
+  assert.deepEqual(mapGradeDistribution({ grades_distribution: [
+    { grade_symbol: '2', percentage: 0 },
+    { grade_symbol: '4.5', percentage: '33,33' },
+    { grade_symbol: '5', percentage: 105 },
+    { grade_symbol: '3', percentage: null },
+  ] }), [{ grade: '2', percentage: 0 }, { grade: '4.5', percentage: 33.33 }]);
 });
 
 test('keeps fallback student details visible without programme data', () => {

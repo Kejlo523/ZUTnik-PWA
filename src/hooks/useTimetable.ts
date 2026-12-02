@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PlanResult, SessionData, ViewMode } from '../types';
 import { buildPlanResultFromWindow, fetchPlanWindow, type PlanWindowData } from '../services/api';
-import { cachedTimetableWindow, coversRange, timetableScope } from '../services/timetable';
+import { cachedTimetableWindow, coversRange, isTimetableViewArchived, timetableScope } from '../services/timetable';
 import { beginRefresh, finishRefresh } from '../services/refreshPolicy';
 import { cache } from '../services/storage';
 import { planCacheKey } from '../app/helpers';
@@ -48,6 +48,17 @@ export function useTimetable({ session, mode, date, search, onResult, onLoading,
       else onResult(null);
     } else onResult(null);
 
+    if (!query.query && isTimetableViewArchived(saved, mode, target)) {
+      if (!hasCache) publish(await fetchPlanWindow(session, {
+        viewMode: mode, currentDate: target, studyId: session.activeStudyId, search: query,
+      }));
+      if (current()) {
+        onLoading(false);
+        if (force) onToast('Archiwalny plan jest odczytywany z zapisanych danych.');
+      }
+      return;
+    }
+
     const existing = requests.current.get(key);
     if (existing) {
       onLoading(true);
@@ -61,12 +72,12 @@ export function useTimetable({ session, mode, date, search, onResult, onLoading,
       if (force) onToast(decision.reason === 'cooldown' ? 'Plan odświeżono niedawno. Ponów za 5 minut.' : decision.reason === 'offline' ? 'Tryb offline. Pokazuję zapisany plan.' : 'Pobieranie chwilowo wstrzymane. Pokazuję zapisany plan.');
       return;
     }
-    if (!(await ensureValid(session)) || !current()) { finishRefresh(session.userId, 'plan', true); return; }
+    if (!(await ensureValid(session)) || !current()) { finishRefresh(session.userId, 'plan', false); return; }
     onLoading(true);
     const request = fetchPlanWindow(session, { viewMode: mode, currentDate: target, studyId: session.activeStudyId,
       search: query, force, onUpdate: publish });
     requests.current.set(key, request);
-    try { publish(await request); finishRefresh(session.userId, 'plan', true); }
+    try { publish(await request); finishRefresh(session.userId, 'plan', true, force); }
     catch (error) {
       finishRefresh(session.userId, 'plan', false);
       if (current()) { if (!hasCache) onError(error); else if (force) onToast('Nie udało się zakończyć synchronizacji. Zachowano zapisany plan.'); }

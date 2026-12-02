@@ -4,7 +4,8 @@ import type {
   CreditSummary,
   ElsCard,
   FinanceRecord,
-  Grade,
+  SemesterGrades,
+  GradeDistributionEntry,
   NewsItem,
   PlanResult,
   SessionData,
@@ -26,7 +27,7 @@ import {
   normalizePlanFilterString,
 } from '../planFilters';
 import { loadOrCreateDeviceId, loadSession } from './storage';
-import { cachedTimetableWindow, syncTimetableWindow, shiftDay, monday } from './timetable';
+import { cachedTimetableWindow, isTimetableViewArchived, syncFullTimetable, syncTimetableWindow, shiftDay, monday } from './timetable';
 import { readResource, saveResource } from './offlineStore';
 
 const API_BASE = import.meta.env.VITE_API_BASE ?? (import.meta.env.DEV ? '/api' : `${import.meta.env.BASE_URL}api`);
@@ -466,14 +467,26 @@ export async function fetchCombinedSemesters(session: SessionData, studyId: stri
   return fetchSemesters(session, studyId);
 }
 
-export async function fetchGrades(session: SessionData, force = false): Promise<Grade[]> {
-  if (!session.usos) return [];
-  const body = await postUsosEndpoint<{ grades?: Grade[] }>(session.usos, '/usos/grades', { force });
-  return ensureArray<Grade>(body.grades);
+export async function fetchSemesterGrades(session: SessionData, force = false): Promise<SemesterGrades> {
+  if (!session.usos) return { current: null, previous: null };
+  return postUsosEndpoint<SemesterGrades>(session.usos, '/usos/grades', { force });
 }
 
-export async function fetchCombinedGrades(session: SessionData, force = false): Promise<Grade[]> {
-  return fetchGrades(session, force);
+export async function fetchGradeDistribution(session: SessionData, examId: string): Promise<GradeDistributionEntry[]> {
+  const key = `grade-distribution:${session.userId}:${examId}`;
+  const saved = await readResource<GradeDistributionEntry[]>(key);
+  if (saved && (Date.now() - saved.ts < 86_400_000 || !navigator.onLine)) return saved.data;
+  if (!session.usos) throw new SessionExpiredError();
+  try {
+    const result = await postUsosEndpoint<{ distribution: GradeDistributionEntry[] }>(
+      session.usos, '/usos/grades/distribution', { examId },
+    );
+    await saveResource(key, result.distribution);
+    return result.distribution;
+  } catch (error) {
+    if (saved) return saved.data;
+    throw error;
+  }
 }
 
 export async function fetchCourseTests(
@@ -1006,6 +1019,9 @@ export interface PlanWindowData {
   daysWithData: string[];
   verifiedWeeks?: string[];
   verifiedWeekTimes?: Record<string, number>;
+  verifiedWeekStarts?: Record<string, string>;
+  archiveBefore?: string;
+  currentTermRange?: { start: string; end: string };
   completeRanges?: Array<{ start: string; end: string }>;
   fetchedAt?: number;
 }
@@ -1072,14 +1088,22 @@ export async function fetchPlanWindow(
   const savedCalendar = await readResource<SessionPeriod[]>('academic-calendar');
   const periods = savedCalendar?.data ?? [];
   const visibleEnd = formatYmd(rangeEnd);
+  const saved = !payload.search.query ? await cachedTimetableWindow(session, payload.search, periods) : null;
+  const archived = !payload.search.query && isTimetableViewArchived(saved, payload.viewMode, payload.currentDate);
   const result = await syncTimetableWindow(session, payload.search, formatYmd(rangeStart),
-    payload.viewMode === 'month' ? visibleEnd : shiftDay(monday(visibleEnd), 13),
+    archived || payload.viewMode === 'month' ? visibleEnd : shiftDay(monday(visibleEnd), 13),
     (path, body) => postUsosEndpoint(session.usos!, path, body),
     { periods, force: payload.force, onUpdate: payload.onUpdate, bulk: !payload.search.query });
   // Calendar scraping must never block the first visible week.
-  result.sessionPeriods = await fetchSessionPeriods();
+  if (!archived) result.sessionPeriods = await fetchSessionPeriods();
   payload.onUpdate?.(result);
   return result;
+}
+
+export async function refreshFullPlan(session: SessionData) {
+  if (!session.usos) throw new SessionExpiredError();
+  const periods = (await readResource<SessionPeriod[]>('academic-calendar'))?.data ?? [];
+  return syncFullTimetable(session, (path, body) => postUsosEndpoint(session.usos!, path, body), periods);
 }
 
 export async function fetchPlan(
@@ -1120,7 +1144,11 @@ export async function fetchCurrentPlanSubjectFilters(
 ): Promise<{ album: string; subjectFilters: PlanResult['subjectFilters']; rangeStart: string; rangeEnd: string; entriesTotal: number }> {
   const window = await cachedTimetableWindow(session, { category: 'album', query: '' });
   if (!window) return { album: session.userId, subjectFilters: [], rangeStart: '', rangeEnd: '', entriesTotal: 0 };
-  const { rangeStart, rangeEnd } = resolveViewRange('month', payload.currentDate);
+  const month = resolveViewRange('month', payload.currentDate);
+  const start = window.currentTermRange?.start ?? window.archiveBefore;
+  const rangeStart = start && start <= payload.currentDate && (window.currentTermRange || start > formatYmd(month.rangeStart))
+    ? parseYmdOrToday(start) : month.rangeStart;
+  const rangeEnd = window.currentTermRange ? parseYmdOrToday(window.currentTermRange.end) : month.rangeEnd;
   const { dayColumns } = buildPlanDayColumns(groupPlanEventsByDay(window.events), rangeStart, rangeEnd);
   return { album: session.userId, subjectFilters: buildPlanSubjectFilters(dayColumns), rangeStart: window.rangeStart, rangeEnd: window.rangeEnd, entriesTotal: window.entriesTotal };
 }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fetchUserPayments, PAYMENT_FIELDS } from './payments.mjs';
+import { fetchUserPayments, fetchUserRemittances, PAYMENT_FIELDS } from './payments.mjs';
 import { mapFinanceRecords } from './mappers.mjs';
 
 test('requests only fields supported by ZUT payments API, once', async () => {
@@ -14,7 +14,7 @@ test('requests only fields supported by ZUT payments API, once', async () => {
     assert.equal(options.secret, 'test-secret');
     assert.equal(options.params.fields, PAYMENT_FIELDS);
     for (const field of options.params.fields.split('|')) assert.ok(documented.has(field), `Unsupported field: ${field}`);
-    return [{ id: 'fee', description: { pl: 'Legitymacja' }, total_amount: '22.00', saldo_amount: '22.00', state: 'unpaid', currency: 'PLN', payment_deadline: '2026-10-15', account_number: '1234' }];
+    return [{ id: 'fee', description: { pl: 'Legitymacja' }, total_amount: '22.00', saldo_amount: '0.00', state: 'unpaid', currency: 'PLN', payment_deadline: '2026-10-15', account_number: '1234' }];
   }, { token: 'test-token', secret: 'test-secret' });
   const [record] = mapFinanceRecords(data);
   assert.equal(calls, 1);
@@ -30,4 +30,13 @@ test('does not retry an upstream failure or replace it with empty payments', asy
   const error = new Error('Upstream unavailable');
   await assert.rejects(fetchUserPayments(async () => { calls++; throw error; }, { token: 'test-token', secret: 'test-secret' }), (result) => result === error);
   assert.equal(calls, 1);
+});
+
+test('requests posted transfers from the remittances endpoint', async () => {
+  const data = await fetchUserRemittances(async (method, options) => {
+    assert.equal(method, 'services/payments/user_remittances');
+    assert.equal(options.params.fields, 'id|description|amount|remaining|date|currency|is_settled');
+    return [{ id: 'transfer', amount: '140', remaining: '0', currency: { id: 'PLN' } }];
+  }, { token: 'test-token', secret: 'test-secret' });
+  assert.equal(mapFinanceRecords([], data)[0].paidValue, 140);
 });

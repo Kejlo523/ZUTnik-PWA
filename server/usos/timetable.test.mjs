@@ -49,3 +49,18 @@ test('resolves the room text from an event without fetching individual room page
   assert.equal(paths.length, 2);
   await gateway.suggest(credentials, { category: 'room', query: 'WI WI2, 216' }); assert.equal(paths.length, 2);
 });
+
+test('passes clipped week length, and retries transient failures on manual request', async () => {
+  let calls = 0;
+  const gateway = createTimetableGateway(async (_path, { params, retryTransient }) => {
+    assert.equal(params.days, '4');
+    if (++calls === 1) throw Object.assign(new Error('test outage'), { status: 503 });
+    assert.equal(retryTransient, true);
+    return [];
+  }, { spacing: 0 });
+  const window = { start: '2026-10-01', days: 4 };
+  await assert.rejects(gateway.week(credentials, { ...window, force: true }));
+  assert.deepEqual(await gateway.week(credentials, { ...window, force: true }), []);
+  assert.equal(calls, 2);
+  await assert.rejects(gateway.week(credentials, { ...window, days: 8 }), /długość zakresu/);
+});

@@ -56,7 +56,29 @@ export interface Grade {
   gradeHistory?: string[];
 }
 
+export interface GradeSemesterSection {
+  id: string;
+  start: string;
+  end: string;
+  courses: { id: string; name: string }[];
+  grades: Grade[];
+}
+
+export interface SemesterGrades {
+  current: GradeSemesterSection | null;
+  previous: GradeSemesterSection | null;
+}
+
+export interface GradeDistributionEntry {
+  grade: string;
+  percentage: number;
+}
+
 export interface FinanceRecord {
+  recordId?: string | null;
+  kind?: 'payment' | 'remittance';
+  currency?: string;
+  status?: 'due' | 'paid' | 'overpaid' | 'unknown';
   title: string;
   amountText: string | null;
   paidText: string | null;

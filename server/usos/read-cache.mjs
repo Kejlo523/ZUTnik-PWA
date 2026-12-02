@@ -8,6 +8,7 @@ const TTL = new Map([
   ['services/apisrv/consumer', 7 * DAY],
   ['services/progs/student', 7 * DAY],
   ['services/progs/student_programme', 7 * DAY],
+  ['services/examrep/exam', DAY],
   ['services/courses/user', 6 * HOUR],
   ['services/courses/user_ects_points', 7 * DAY],
   ['services/credits/used_sum', 7 * DAY],
@@ -89,7 +90,9 @@ export function createUsosReadCache(fetchSource, { now = Date.now, spacing = 250
       return structuredClone(cached.data);
     }
     if (pending.has(key)) { stats.coalesced++; return structuredClone(await pending.get(key)); }
-    if (cached?.retryAt > now()) { stats.backoffSkips++; throw cached.error; }
+    if (cached?.retryAt > now() && !(options.retryTransient && cached.error?.status >= 500)) {
+      stats.backoffSkips++; throw cached.error;
+    }
     if (pending.size >= 64) {
       stats.backoffSkips++;
       throw Object.assign(new Error('Synchronizacja jest zajęta. Spróbuj później.'), { status: 503 });

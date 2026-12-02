@@ -31,16 +31,17 @@ export function beginRefresh(scope: string, module: ResourceModule, manual: bool
   if (module !== 'plan' && active.has(key(scope, module))) return { allow: false, reason: 'inflight' };
   const ledger = load(scope, module);
   // Timetable ranges have their own request keys; other modules must also tolerate a failed cache write.
-  const decision = decideRefresh(ledger, { now: Date.now(), manual, online: navigator.onLine, fresh, hasCache, limitMissing: module !== 'plan' });
+  const policyLedger = module === 'plan' && manual ? { ...ledger, retryAt: 0 } : ledger;
+  const decision = decideRefresh(policyLedger, { now: Date.now(), manual, online: navigator.onLine, fresh, hasCache, limitMissing: module !== 'plan' });
   if (decision.allow) {
     if (module !== 'plan') active.add(key(scope, module));
-    save(scope, module, { ...ledger, lastAttempt: Date.now(), lastManual: manual ? Date.now() : ledger.lastManual });
+    save(scope, module, { ...ledger, lastAttempt: Date.now(), lastManual: manual && module !== 'plan' ? Date.now() : ledger.lastManual });
   }
   return decision;
 }
-export function finishRefresh(scope: string, module: ResourceModule, success: boolean) {
+export function finishRefresh(scope: string, module: ResourceModule, success: boolean, manual = false) {
   active.delete(key(scope, module));
   const ledger = load(scope, module);
   const failures = success ? 0 : ledger.failures + 1;
-  save(scope, module, { ...ledger, failures, retryAt: success ? 0 : Date.now() + Math.min(6 * 3_600_000, MANUAL_COOLDOWN * 2 ** (failures - 1)) });
+  save(scope, module, { ...ledger, failures, lastManual: module === 'plan' && manual && success ? Date.now() : ledger.lastManual, retryAt: success ? 0 : Date.now() + Math.min(6 * 3_600_000, MANUAL_COOLDOWN * 2 ** (failures - 1)) });
 }

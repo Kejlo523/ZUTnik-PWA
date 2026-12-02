@@ -59,26 +59,26 @@ export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 50
     const owner = crypto.createHash('sha256').update(JSON.stringify([credentials.token, credentials.secret])).digest('hex');
     const key = `${owner}:${endpoint}:${JSON.stringify(params)}`;
     const cached = entries.get(key);
-    if (cached?.data !== undefined && now() - cached.ts < (force ? 5 * 60_000 : ttl)) return cached.data;
+    if (cached?.data !== undefined && !(force && cached.error) && now() - cached.ts < (force ? 5 * 60_000 : ttl)) return cached.data;
     if (requests.has(key)) return requests.get(key);
     if (requests.size >= 64) throw failure('Synchronizacja jest zajęta. Spróbuj ponownie za kilka minut.', 503);
-    if (cached?.retryAt > now()) {
-      if (cached.data !== undefined) return cached.data;
-      throw failure('USOS jest niedostępny. Spróbuj ponownie za kilka minut.', 503);
+    if (cached?.retryAt > now() && (!force || !(cached.error?.status >= 500))) {
+      if (!force && cached.data !== undefined && ![401, 403].includes(cached.error?.status)) return cached.data;
+      throw cached.error;
     }
     const operation = queue.catch(() => {}).then(async () => {
       const wait = Math.max(0, spacing - (now() - previousStart));
       if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
       previousStart = now();
       try {
-        const data = await fetchUsos(endpoint, { ...credentials, params, force });
+        const data = await fetchUsos(endpoint, { ...credentials, params, force, retryTransient: force });
         entries.delete(key); entries.set(key, { data, ts: now() });
         while (entries.size > 1500) entries.delete(entries.keys().next().value);
         return data;
       } catch (error) {
-        entries.set(key, { ...cached, retryAt: now() + 5 * 60_000 });
+        entries.set(key, { ...cached, retryAt: now() + 5 * 60_000, error });
         while (entries.size > 1500) entries.delete(entries.keys().next().value);
-        if (cached?.data !== undefined && ![401, 403].includes(error.status)) return cached.data;
+        if (!force && cached?.data !== undefined && ![401, 403].includes(error.status)) return cached.data;
         throw error;
       }
     });
@@ -93,15 +93,14 @@ export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 50
     return identifier(match[2]);
   }
 
-  async function week(credentials, { start, category = 'album', query = '', album = '', force = false }) {
+  async function week(credentials, { start, days = 7, category = 'album', query = '', force = false }) {
     query = String(query || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !Number.isFinite(Date.parse(start))) throw failure('Nieprawidłowa data planu.');
-    const params = { start, days: '7', fields: ACTIVITY_FIELDS };
+    if (!Number.isInteger(days) || days < 1 || days > 7) throw failure('Nieprawidłowa długość zakresu planu.');
+    const params = { start, days: String(days), fields: ACTIVITY_FIELDS };
     let endpoint = 'services/tt/student';
     if (query.trim()) {
-      if (category === 'album') {
-        if (query.replace(/^s/i, '') !== String(album)) throw failure('USOS udostępnia tylko plan zalogowanego studenta.');
-      } else if (category === 'teacher') { endpoint = 'services/tt/staff'; params.user_id = selected(query); }
+      if (category === 'teacher') { endpoint = 'services/tt/staff'; params.user_id = selected(query); }
       else if (category === 'room') { endpoint = 'services/tt/room'; params.room_id = selected(query); }
       else if (category === 'subject') {
         endpoint = 'services/tt/course_edition'; params.course_id = selected(query);
@@ -114,15 +113,17 @@ export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 50
       } else if (category === 'group') {
         const match = query.match(/\[(\d+):(\d+)\]$/);
         if (!match) throw failure('Wybierz grupę przedmiotu z wyników.');
-        return group(credentials, { unit: match[1], number: match[2] });
+        return group(credentials, { unit: match[1], number: match[2], force });
       } else throw failure('Nieobsługiwana kategoria wyszukiwania.');
     }
     return mapActivities(await read(credentials, endpoint, params, 6 * HOUR, force === true));
   }
 
-  async function catalog(credentials) { return mapCatalog(await read(credentials, 'services/groups/participant', { active_terms: 'false', fields: GROUP_FIELDS }, 7 * 24 * HOUR)); }
-  async function group(credentials, { unit, number, metadata = null }) {
-    return mapActivities(await read(credentials, 'services/tt/classgroup_dates2', { unit_id: identifier(unit), group_number: identifier(number), fields: ACTIVITY_FIELDS }, 7 * 24 * HOUR), metadata);
+  async function catalog(credentials, { force = false } = {}) {
+    return mapCatalog(await read(credentials, 'services/groups/participant', { active_terms: 'false', fields: GROUP_FIELDS }, 7 * 24 * HOUR, force === true));
+  }
+  async function group(credentials, { unit, number, metadata = null, force = false }) {
+    return mapActivities(await read(credentials, 'services/tt/classgroup_dates2', { unit_id: identifier(unit), group_number: identifier(number), fields: ACTIVITY_FIELDS }, 7 * 24 * HOUR, force === true), metadata);
   }
 
   async function suggest(credentials, { category, query }) {

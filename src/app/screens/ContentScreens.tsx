@@ -567,9 +567,11 @@ interface SettingsScreenProps {
   settings: AppSettings;
   setSettings: Dispatch<SetStateAction<AppSettings>>;
   t: TranslateFn;
+  planSyncBusy: boolean;
+  onFullPlanSync?: () => void;
 }
 
-export function SettingsScreen({ settings, setSettings, t }: SettingsScreenProps) {
+export function SettingsScreen({ settings, setSettings, t, planSyncBusy, onFullPlanSync }: SettingsScreenProps) {
   const [message, setMessage] = useState('');
   const input = useRef<HTMLInputElement>(null);
   const account = loadSession()?.userId || '';
@@ -618,6 +620,12 @@ export function SettingsScreen({ settings, setSettings, t }: SettingsScreenProps
     <section className="settings-section"><h2 className="settings-card-title">{t('settings.dataTitle')}</h2><div className="settings-section-body">
       <div className="settings-row"><span>{t('settings.backgroundRefresh')}</span><small>{t('settings.backgroundOff')}</small></div>
       <div className="settings-row"><span>{t('settings.manualRefresh')}</span><small>{t('settings.cooldown')}</small></div>
+      {onFullPlanSync && <div className="settings-plan-sync">
+        <p>{t('settings.planSyncDescription')}</p>
+        <button type="button" className="secondary-btn" disabled={planSyncBusy} onClick={onFullPlanSync}>
+          <Ic n="refresh" />{t(planSyncBusy ? 'settings.planSyncRunning' : 'settings.planSyncTitle')}
+        </button>
+      </div>}
     </div></section>
   </div></section>;
 }

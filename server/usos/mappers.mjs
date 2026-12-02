@@ -301,6 +301,42 @@ function mapSingleGrade(entry, course, type, ects) {
   };
 }
 
+const isoDatePattern = /^\d{4}-\d{2}-\d{2}$/;
+
+export function academicTermDates(term) {
+  const id = firstNonEmpty(term?.id);
+  const start = firstNonEmpty(term?.start_date);
+  const end = firstNonEmpty(term?.finish_date);
+  return id && isoDatePattern.test(start) && isoDatePattern.test(end) && start <= end ? { id, start, end } : null;
+}
+
+export function selectGradeTerms(terms, today) {
+  const ordered = terms.filter(Boolean).sort((a, b) => b.start.localeCompare(a.start)
+    || a.end.localeCompare(b.end) || b.id.localeCompare(a.id));
+  const current = ordered.find((term) => term.start <= today && today <= term.end) ?? null;
+  const previous = ordered.find((term) => current ? term.start < current.start : term.end < today) ?? null;
+  return { current, previous };
+}
+
+export function mapGradeSection(term, coursesResponse, ectsResponse, gradesResponse) {
+  if (!term) return null;
+  const courses = [...buildCourseMapForTerm(coursesResponse, term.id).values()]
+    .map((course) => ({ id: course.id, name: course.name || course.id }))
+    .sort((a, b) => a.name.localeCompare(b.name, 'pl'));
+  return { ...term, courses, grades: mapGrades({ termId: term.id, coursesResponse, ectsResponse, gradesResponse }) };
+}
+
+export function mapGradeDistribution(payload) {
+  if (!Array.isArray(payload?.grades_distribution)) return [];
+  return payload.grades_distribution.flatMap((item) => {
+    const grade = firstNonEmpty(item?.grade_symbol);
+    const raw = firstNonEmpty(item?.percentage);
+    const percentage = Number(raw.replace(',', '.'));
+    return grade && raw && Number.isFinite(percentage) && percentage >= 0 && percentage <= 100
+      ? [{ grade, percentage }] : [];
+  });
+}
+
 function latestGradeCourse(entry) {
   const edition = entry?.course_edition && typeof entry.course_edition === 'object' ? entry.course_edition : {};
   const directCourse = entry?.course && typeof entry.course === 'object' ? entry.course : {};
@@ -319,6 +355,9 @@ function latestGradeCourse(entry) {
 
 function gradeDedupeKey(grade) {
   return [
+    grade.courseId,
+    grade.examId,
+    grade.examSessionNumber,
     grade.subjectName,
     grade.grade,
     grade.type,
@@ -402,70 +441,57 @@ export function mapGrades({ termId = '', termIds: scopedTermIds = null, coursesR
   return out;
 }
 
-function moneyText(value, currency = 'PLN') {
-  const num = parseFlexibleNumber(value);
-  if (!Number.isFinite(num)) return null;
-  return `${new Intl.NumberFormat('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(num)} ${currency || 'PLN'}`;
+function money(row, field) {
+  const raw = row[field];
+  if (raw == null) return null;
+  const text = typeof raw === 'number' || typeof raw === 'string' ? String(raw).trim().replace(',', '.') : '';
+  if (!/^[-+]?\d+(?:\.\d+)?$/.test(text)) throw new Error(`Invalid USOS amount: ${field}`);
+  const cents = Math.round(Number(text) * 100);
+  if (!Number.isSafeInteger(cents)) throw new Error(`Invalid USOS amount: ${field}`);
+  return cents;
 }
 
-function paymentStatusSymbol(row) {
-  return firstNonEmpty(row?.status?.symbol, row?.status, row?.state?.symbol, row?.state).toLowerCase();
+function currencyCode(value) {
+  const id = typeof value === 'string' ? value : value?.id;
+  return typeof id === 'string' && /^[a-z]{3}$/i.test(id.trim()) ? id.trim().toUpperCase() : '';
 }
 
-function isPaymentPaid(row) {
-  const status = paymentStatusSymbol(row);
-  return row?.is_paid === true
-    || String(row?.is_paid || '').toLowerCase() === 'true'
-    || status === '1'
-    || status === 'paid'
-    || status.includes('settled')
-    || status.includes('closed')
-    || status.includes('rozlic');
-}
-
-function normalizePaymentBalance(row) {
-  const hasSaldo = firstNonEmpty(row?.saldo_amount);
-  const saldo = parseFlexibleNumber(row?.saldo_amount);
-  const state = paymentStatusSymbol(row);
-  if (hasSaldo) {
-    if (Math.abs(saldo) <= 0.0001) return 0;
-    if (state.includes('overpaid') || state.includes('nadp')) return Math.abs(saldo);
-    if (isPaymentPaid(row)) return 0;
-    return saldo < 0 ? saldo : -saldo;
-  }
-
-  const amount = parseFlexibleNumber(firstNonEmpty(row?.amount, row?.total_amount));
-  if (isPaymentPaid(row)) return 0;
-  return amount > 0 ? -amount : 0;
-}
-
-export function mapFinanceRecords(payments) {
-  return asArray(payments).map((row) => {
-    const currency = firstNonEmpty(row?.currency, 'PLN');
-    const hasAndroidAmount = Boolean(firstNonEmpty(row?.amount));
-    const amountValue = parseFlexibleNumber(firstNonEmpty(row?.total_amount, row?.amount, row?.saldo_amount));
-    const balanceValue = normalizePaymentBalance(row);
-    const paidValue = hasAndroidAmount
-      ? (isPaymentPaid(row) ? amountValue : 0)
-      : (balanceValue < 0 ? Math.max(0, amountValue - Math.abs(balanceValue)) : amountValue);
-    const title = localizedField(row, 'description')
-      || localizedField(row, 'name')
-      || localizedField(row, 'title')
-      || firstNonEmpty(row?.type, row?.debt_type, row?.id, 'Pozycja finansowa');
-
-    return {
-      title,
-      amountText: amountValue ? moneyText(amountValue, currency) : null,
-      paidText: paidValue ? moneyText(paidValue, currency) : null,
-      dueDateText: firstNonEmpty(row?.payment_deadline, row?.due_date) || null,
-      paidDateText: firstNonEmpty(row?.paid_date) || null,
-      balanceText: moneyText(balanceValue, currency),
-      accountText: firstNonEmpty(row?.account_number) || null,
-      amountValue,
-      paidValue,
-      balanceValue,
-    };
-  });
+export function mapFinanceRecords(payments, remittances = []) {
+  if (!Array.isArray(payments) || !Array.isArray(remittances)) throw new Error('Invalid USOS finance response');
+  const decimal = (cents) => cents == null ? null : (cents / 100).toFixed(2);
+  return [
+    ...payments.map((row) => {
+      const charge = money(row, 'total_amount');
+      const settlements = money(row, 'saldo_amount');
+      // saldo_amount is the settlement adjustment. The corrected installment is 1 - (-139) = 140.
+      const balance = charge == null || settlements == null ? null : settlements - charge;
+      const due = balance == null ? null : Math.max(0, -balance);
+      return {
+        recordId: row.id == null ? null : `payment:${row.type ?? ''}:${row.debt_type ?? ''}:${row.id}`,
+        kind: 'payment', currency: currencyCode(row.currency), title: localizedField(row, 'description') || 'Należność',
+        status: balance == null ? 'unknown' : balance < 0 ? 'due' : balance > 0 ? 'overpaid' : 'paid',
+        amountText: decimal(due), amountValue: (due ?? 0) / 100,
+        balanceText: decimal(balance), balanceValue: (balance ?? 0) / 100,
+        paidText: null, paidValue: 0, paidDateText: null,
+        dueDateText: firstNonEmpty(row.payment_deadline) || null,
+        accountText: firstNonEmpty(row.account_number) || null,
+      };
+    }),
+    ...remittances.map((row) => {
+      const amount = money(row, 'amount');
+      const remaining = money(row, 'remaining');
+      return {
+        recordId: row.id == null ? null : `remittance:${row.id}`,
+        kind: 'remittance', currency: currencyCode(row.currency), title: localizedField(row, 'description') || 'Wpłata',
+        status: amount == null ? 'unknown' : remaining > 0 ? 'overpaid' : 'paid',
+        amountText: decimal(amount), amountValue: (amount ?? 0) / 100,
+        balanceText: decimal(remaining), balanceValue: Math.max(0, remaining ?? 0) / 100,
+        paidText: decimal(amount), paidValue: (amount ?? 0) / 100,
+        paidDateText: firstNonEmpty(row.date) || null,
+        dueDateText: null, accountText: null,
+      };
+    }),
+  ];
 }
 
 export function mapInfoPayload({ user, selectedProgramme, programmes, cards, calendarEvents, activeTerm }) {

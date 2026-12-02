@@ -41,17 +41,17 @@ interface PlanSearchSheetProps {
 export function PlanSearchSheet(props: PlanSearchSheetProps) {
   const { planSearchOpen, planSearchCat, planSearchQ, planSearchSuggestions, planSearchLoading, planSearchDebounceRef, fetchPlanSearchSuggestions, t } = props;
   const [query, setQuery] = useState(props.initialSearch?.query ?? planSearchQ);
-  const [category, setCategory] = useState(props.initialSearch?.category ?? planSearchCat);
+  const initialCategory = props.initialSearch?.category ?? planSearchCat;
+  const [category, setCategory] = useState(initialCategory === 'album' ? 'teacher' : initialCategory);
   useEffect(() => {
     return () => { if (planSearchDebounceRef.current) clearTimeout(planSearchDebounceRef.current); };
   }, [planSearchDebounceRef]);
   if (!planSearchOpen) return null;
-  const canSubmit = category === 'album' ? /^s?\d+$/i.test(query.trim())
-    : category === 'group' ? /\[\d+:\d+\]$/.test(query.trim()) : /\[[^\s[\]]+\]$/.test(query.trim());
+  const canSubmit = category === 'group' ? /\[\d+:\d+\]$/.test(query.trim()) : /\[[^\s[\]]+\]$/.test(query.trim());
   const suggest = (value: string, kind = category) => {
     setQuery(value); props.setPlanSearchSuggestions([]);
     if (planSearchDebounceRef.current) clearTimeout(planSearchDebounceRef.current);
-    if (kind !== 'album' && value.trim().length >= 2) planSearchDebounceRef.current = setTimeout(() => void fetchPlanSearchSuggestions(kind, value.trim()), 650);
+    if (value.trim().length >= 2) planSearchDebounceRef.current = setTimeout(() => void fetchPlanSearchSuggestions(kind, value.trim()), 650);
   };
   const submit = () => {
     if (!canSubmit) return;
@@ -61,7 +61,7 @@ export function PlanSearchSheet(props: PlanSearchSheetProps) {
   };
   return <Sheet title="Szukaj w planie" onClose={() => props.setPlanSearchOpen(false)}>
     <label className="field-label">{t('search.category')}<select value={category} onChange={(event) => { setCategory(event.target.value); suggest(query, event.target.value); }}>
-      <option value="album">{t('search.catAlbum')}</option><option value="teacher">{t('search.catTeacher')}</option><option value="group">{t('search.catGroup')}</option><option value="room">{t('search.catRoom')}</option><option value="subject">{t('search.catSubject')}</option>
+      <option value="teacher">{t('search.catTeacher')}</option><option value="group">{t('search.catGroup')}</option><option value="room">{t('search.catRoom')}</option><option value="subject">{t('search.catSubject')}</option>
     </select></label>
     <label className="field-label">{t('search.queryLabel')}<div className="search-input-wrapper"><input autoFocus value={query} onChange={(event) => suggest(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') submit(); }} placeholder={t('search.queryPlaceholder')} />{planSearchLoading && <LoadingIndicator className="search-spinner-inline" />}</div></label>
     <div className="search-suggestions-container" aria-live="polite">{planSearchSuggestions.map((value) => <button className="search-suggestion-item" key={value} onClick={() => { if (value.trimEnd().endsWith('/')) suggest(value); else { setQuery(value); props.setPlanSearchSuggestions([]); } }}>{value}</button>)}</div>

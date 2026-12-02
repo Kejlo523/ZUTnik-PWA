@@ -1,6 +1,6 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { cachedTimetableWindow, clearTimetableAccount, syncTimetableWindow } from '../../src/services/timetable';
-import { coversRange } from '../../src/services/timetable';
+import { coversRange, fullTimetableRemaining, syncFullTimetable } from '../../src/services/timetable';
 import type { SessionData } from '../../src/types';
 
 const row = (start: string, worker = '') => ({ sourceId: `class:1:1:${start}T10:00:00:${start}T12:00:00`, start: `${start}T10:00:00`, end: `${start}T12:00:00`, subject: 'Statystyka', title: 'Statystyka', worker, lessonForm: 'Wykład', lessonFormShort: 'W' });
@@ -51,4 +51,46 @@ it('does not write a response which finishes after logout', async () => {
   const rejected = expect(operation).rejects.toThrow('Synchronizacja anulowana');
   await ready; await clearTimetableAccount(account.userId); finish?.({ data: [row('2026-10-05')] });
   await rejected; expect(await cachedTimetableWindow(account, search)).toBeNull();
+});
+
+it('makes no requests for archived dates and preserves the old side of a shared week after full sync', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-04T12:00:00Z'));
+  const account = session('archive-test');
+  let switched = false;
+  const calls: { kind: string; body: Record<string, unknown> }[] = [];
+  const previous = { id: 'L', start: '2026-03-01', end: '2026-10-05', groups: [{ course_unit_id: 'old', group_number: '1', term_id: 'L' }] };
+  const current = { id: 'Z', start: '2026-10-01', end: '2026-10-18', groups: [{ course_unit_id: 'new', group_number: '1', term_id: 'Z' }] };
+  const transport = async <T>(path: string, body: Record<string, unknown> = {}) => {
+    const kind = path.split('/').at(-1)!;
+    calls.push({ kind, body });
+    const data = kind === 'catalog' ? switched ? [current] : [previous] : kind === 'group' ? []
+      : switched ? [row('2026-10-01', 'Bieżące')] : [row('2026-09-29', 'Archiwalne')];
+    return { data } as T;
+  };
+  try {
+    // At first the older term is the only one known and this week is still active.
+    await syncTimetableWindow(account, search, '2026-10-01', '2026-10-04', transport, { bulk: true });
+    await syncTimetableWindow(account, search, '2026-09-29', '2026-09-29', transport, { force: true });
+    calls.length = 0;
+    switched = true;
+    const complete = await syncFullTimetable(account, transport);
+    expect(calls.some(({ kind, body }) => kind === 'week' && body.start === '2026-10-01' && body.days === 4)).toBe(true);
+    expect(calls.some(({ kind, body }) => kind === 'group' && body.unit === 'new')).toBe(true);
+    expect(calls.some(({ kind, body }) => kind === 'group' && body.unit === 'old')).toBe(false);
+    expect(complete.events.find((event) => event.start.startsWith('2026-09-29'))?.worker).toBe('Archiwalne');
+    expect(complete.events.find((event) => event.start.startsWith('2026-10-01'))?.worker).toBe('Bieżące');
+    expect(await fullTimetableRemaining(account)).toBe(7_200_000);
+    calls.length = 0;
+    await syncTimetableWindow(account, search, '2026-09-29', '2026-09-29', transport, { bulk: true, force: true });
+    await expect(syncFullTimetable(account, transport)).rejects.toThrow('2 godzin');
+    expect(calls).toEqual([]);
+  } finally { vi.useRealTimers(); }
+});
+
+it('does not start the full-sync cooldown after an error', async () => {
+  const account = session('full-timetable-retry');
+  await expect(syncFullTimetable(account, async () => { throw new Error('test outage'); })).rejects.toThrow('test outage');
+  expect(await fullTimetableRemaining(account)).toBe(0);
+  await syncFullTimetable(account, async <T>() => ({ data: [] }) as T);
+  expect(await fullTimetableRemaining(account)).toBeGreaterThan(0);
 });

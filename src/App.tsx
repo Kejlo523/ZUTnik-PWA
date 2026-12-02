@@ -6,7 +6,7 @@ import { useScreenMotion } from './hooks/useScreenMotion';
 import { usePwaInstall } from './hooks/usePwaInstall';
 import { beginRefresh, finishRefresh, type ResourceModule } from './services/refreshPolicy';
 import { removeResources, readResource, saveResource } from './services/offlineStore';
-import { clearTimetableAccount } from './services/timetable';
+import { clearTimetableAccount, fullTimetableRemaining, isTimetableViewArchived } from './services/timetable';
 import { filterTimetable } from './services/timetablePages';
 import type {
   CalendarEvent,
@@ -14,6 +14,7 @@ import type {
   ElsCard,
   FinanceSnapshot,
   Grade,
+  SemesterGrades,
   NewsItem,
   PlanResult,
   ScreenKey,
@@ -25,7 +26,8 @@ import type {
   ViewMode,
 } from './types';
 import {
-  fetchCombinedGrades,
+  fetchSemesterGrades,
+  refreshFullPlan,
   fetchCombinedStudies,
   fetchCreditSummary,
   fetchCurrentPlanSubjectFilters,
@@ -63,19 +65,17 @@ import {
   getPlanEventFilterTypeKey,
   getPlanEventSubjectLabel,
   normalizePlanFilterKey,
-  normalizePlanFilterString,
 } from './planFilters';
+import { availableGradeSemesters, currentGradePlaceholders, groupGradeRows } from './app/gradeSemesters';
 import { exportPlanToIcs } from './app/planExport';
 import { SCREEN_I18N_KEY } from './app/constants';
 import {
   collapseCorrectedGrades,
-  extractGradeBaseSubject,
   fmtDec,
   gradeMatchesHiddenPlanFilter,
   getSessionSignature,
   isFinalGradeType,
   parseGradeNum,
-  planSubjectFilterSubject,
   sumUniqueEcts,
   todayYmd,
 } from './app/helpers';
@@ -138,9 +138,7 @@ function formatCreditMetric(value: number | null | undefined, fallback: number):
   }).format(Math.max(0, source));
 }
 
-function keepRealGrades(items: Grade[]): Grade[] {
-  return items.filter((item) => item.grade?.trim() || !isFinalGradeType(item.type, item.subjectName));
-}
+const EMPTY_GRADES: Grade[] = [];
 
 function App() {
   const [session, setSession] = useState<SessionData | null>(() => loadSession());
@@ -185,6 +183,7 @@ function App() {
   const [planDate, setPlanDate] = useState(todayYmd);
   const [planResult, setPlanResult] = useState<PlanResult | null>(null);
   const [planLoading, setPlanLoading] = useState(false);
+  const [fullPlanSyncBusy, setFullPlanSyncBusy] = useState(false);
   const [planUpdatedAt, setPlanUpdatedAt] = useState(0);
   const [gradesUpdatedAt, setGradesUpdatedAt] = useState(0);
   const [planSearchOpen, setPlanSearchOpen] = useState(false);
@@ -201,12 +200,16 @@ function App() {
   const planMoreMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Grades
-  const [grades, setGrades] = useState<Grade[]>([]);
+  const [semesterGrades, setSemesterGrades] = useState<SemesterGrades | null>(null);
+  const gradeDay = todayYmd();
+  const { current: currentGradeSemester, previous: previousGradeSemester } = useMemo(
+    () => availableGradeSemesters(semesterGrades, gradeDay), [semesterGrades, gradeDay],
+  );
+  const grades = currentGradeSemester?.grades ?? EMPTY_GRADES;
   const [gradesLoading, setGradesLoad] = useState(false);
   const [gradesPlanAlbum, setGradesPlanAlbum] = useState('');
   const [gradesPlanSubjectFilters, setGradesPlanSubjectFilters] = useState<PlanResult['subjectFilters']>([]);
   const [expandedGradeSubjects, setExpandedGradeSubjects] = useState<Record<string, boolean>>({});
-  const gradesRef = useRef<Grade[]>([]);
   const creditsRef = useRef<CreditSummary | null>(null);
   const gradesPlanFilterRequestIdRef = useRef<string>('');
   const gradesPlanFilterCacheRef = useRef<Record<string, { album: string; filters: PlanResult['subjectFilters'] }>>({});
@@ -247,10 +250,6 @@ function App() {
   useEffect(() => {
     planHiddenSubjectKeysByAlbumRef.current = planHiddenSubjectKeysByAlbum;
   }, [planHiddenSubjectKeysByAlbum]);
-
-  useEffect(() => {
-    gradesRef.current = grades;
-  }, [grades]);
 
   useEffect(() => {
     creditsRef.current = credits;
@@ -574,12 +573,13 @@ function App() {
         clearAccountCache(previous.userId);
         void clearTimetableAccount(previous.userId);
         void removeResources(`suggest:${previous.userId}:`);
+        void removeResources(`grade-distribution:${previous.userId}:`);
         void removeResources(`photo:${previous.userId}`, true);
         void removeResources(`stats:${previous.userId}`, true);
       }
       saveSession(null);
       sessionStorage.removeItem('usos_request_token_secret');
-      setGrades([]); setPlanResult(null); setDetails(null); setHistory([]);
+      setSemesterGrades(null); setPlanResult(null); setDetails(null); setHistory([]);
       setEls(null); setCredits(null); setFinanceSnapshot(EMPTY_FINANCE_SNAPSHOT);
     }
   }, [showToast]);
@@ -742,6 +742,24 @@ function App() {
     ensureValid: ensureSessionStillValid, onError: showGlobalError, onToast: showToast,
   });
 
+  const syncEntirePlan = async () => {
+    if (!session || fullPlanSyncBusy) return;
+    const owner = getSessionSignature(session);
+    setFullPlanSyncBusy(true);
+    try {
+      const remaining = await fullTimetableRemaining(session);
+      if (remaining > 0) {
+        showToast(t('settings.planSyncWait').replace('{{minutes}}', String(Math.ceil(remaining / 60_000))));
+        return;
+      }
+      if (!navigator.onLine) { showToast(t('settings.planSyncOffline')); return; }
+      if (!(await ensureSessionStillValid(session))) return;
+      await refreshFullPlan(session);
+      if (activeSessionKeyRef.current === owner) showToast(t('settings.planSyncDone'));
+    } catch (error) {
+      if (activeSessionKeyRef.current === owner && !handleSessionError(error)) showToast(t('settings.planSyncFailed'));
+    } finally { setFullPlanSyncBusy(false); }
+  };
   useEffect(() => {
     if (!currentPlanAlbum) return;
     let cancelled = false;
@@ -824,9 +842,9 @@ function App() {
   ]);
 
   const applyPlanSearch = useCallback((category: string, query: string) => {
-    const value = query.trim(); if (!session || !value) return;
+    const value = query.trim(); if (!session || !value || !['teacher', 'group', 'room', 'subject'].includes(category)) return;
     setSelectedPlanEvent(null); setPlanMoreMenuOpen(false); setPlanFiltersOpen(false);
-    if (!/\\[[^\\[\\]]+\\]$/.test(value) && category !== 'album') {
+    if (!/\\[[^\\[\\]]+\\]$/.test(value)) {
       setPlanSearchSeed({ category, query: value });
       setPlanSearchOpen(true);
       void fetchPlanSearchSuggestions(category, value);
@@ -871,50 +889,63 @@ function App() {
 
   const loadGradesData = useCallback(async (forceRefresh = false) => {
     if (!session) return;
-    const scope = `${session.userId}:${activeStudyId || ''}`;
-    const key = `${session.userId}_active_terms_v4`;
-    const cached = cache.loadGradesForce(key);
+    const owner = getSessionSignature(session);
+    const scope = `${session.userId}:${session.activeStudyId || ''}`;
+    const key = session.userId;
+    const cached = cache.loadSemesterGradesForce(key);
     const info = activeStudyId ? cache.loadInfoForce(activeStudyId) : null;
     const savedCredits = cache.loadCreditsForce(activeStudyId || '') ?? info?.credits;
     if (savedCredits) setCredits(savedCredits);
-    if (cached) { setGrades(keepRealGrades(cached)); setGradesUpdatedAt(cache.loadGradesTimestamp(key)); }
-    if (!(await allowNetwork(session, 'grades', forceRefresh, cache.loadGrades(key) !== null, cached !== null))) return;
+    if (cached) {
+      setSemesterGrades(cached);
+      setGradesUpdatedAt(cache.loadSemesterGradesTimestamp(key));
+    }
+    const freshCache = cache.loadSemesterGrades(key);
+    const fresh = freshCache != null && (!freshCache.current || freshCache.current.end >= todayYmd());
+    if (!(await allowNetwork(session, 'grades', forceRefresh, fresh, cached !== null))) return;
+    if (activeSessionKeyRef.current !== owner) { finishRefresh(scope, 'grades', false); return; }
     setGradesLoad(true); setGlobalError('');
     try {
       const [result, summary] = await Promise.allSettled([
-        fetchCombinedGrades(session, forceRefresh),
+        fetchSemesterGrades(session, forceRefresh),
         forceRefresh || !cache.loadCredits(activeStudyId || '') ? fetchCreditSummary(session, activeStudyId, forceRefresh) : Promise.resolve(savedCredits),
       ]);
+      if (activeSessionKeyRef.current !== owner) { finishRefresh(scope, 'grades', false); return; }
       if (result.status === 'rejected') throw result.reason;
       if (summary.status === 'fulfilled' && summary.value) {
         setCredits(summary.value); cache.saveCredits(activeStudyId || '', summary.value);
       }
-      const fresh = keepRealGrades(result.value);
-      cache.saveGrades(key, fresh); setGrades(fresh); setGradesUpdatedAt(Date.now());
+      cache.saveSemesterGrades(key, result.value);
+      setSemesterGrades(result.value); setGradesUpdatedAt(Date.now());
       finishRefresh(scope, 'grades', true);
     } catch (error) {
       finishRefresh(scope, 'grades', false);
-      if (!handleSessionError(error) && !cached && !gradesRef.current.length && navigator.onLine) showGlobalError(error, 'Nie można pobrać ocen.');
+      if (activeSessionKeyRef.current !== owner) return;
+      if (!handleSessionError(error) && !cached && navigator.onLine) showGlobalError(error, 'Nie można pobrać ocen.');
       else if (forceRefresh && navigator.onLine) showToast('Pokazuję zapisane oceny. USOS jest chwilowo niedostępny.');
-    } finally { setGradesLoad(false); }
+    } finally { if (activeSessionKeyRef.current === owner) setGradesLoad(false); }
   }, [session, activeStudyId, allowNetwork, handleSessionError, showGlobalError, showToast]);
 
   const loadFinanceData = useCallback(async (forceRefresh = false) => {
     if (!session || !activeStudyId) return;
-    const scope = `${session.userId}:${activeStudyId}`;
-    const saved = cache.loadFinanceForce(activeStudyId);
+    const scope = `${session.userId}:${session.activeStudyId || ''}`;
+    const owner = getSessionSignature(session);
+    const saved = cache.loadFinanceForce(scope);
     if (saved) setFinanceSnapshot(saved);
-    if (!(await allowNetwork(session, 'finance', forceRefresh, !!cache.loadFinance(activeStudyId), saved !== null))) return;
+    if (!(await allowNetwork(session, 'finance', forceRefresh, !!cache.loadFinance(scope), saved !== null))) return;
+    if (activeSessionKeyRef.current !== owner) { finishRefresh(scope, 'finance', false); return; }
     setFinanceLoading(true); setGlobalError('');
     try {
       const records = await fetchFinance(session, activeStudyId, forceRefresh);
+      if (activeSessionKeyRef.current !== owner) { finishRefresh(scope, 'finance', false); return; }
       const snapshot: FinanceSnapshot = { records, fetchedAt: Date.now() };
-      cache.saveFinance(activeStudyId, snapshot); setFinanceSnapshot(snapshot);
+      cache.saveFinance(scope, snapshot); setFinanceSnapshot(snapshot);
       finishRefresh(scope, 'finance', true);
     } catch (error) {
       finishRefresh(scope, 'finance', false);
+      if (activeSessionKeyRef.current !== owner) return;
       if (!handleSessionError(error) && !saved && navigator.onLine) showGlobalError(error, 'Nie można pobrać finansów.');
-    } finally { setFinanceLoading(false); }
+    } finally { if (activeSessionKeyRef.current === owner) setFinanceLoading(false); }
   }, [session, activeStudyId, allowNetwork, handleSessionError, showGlobalError]);
 
   const loadInfoData = useCallback(async (forceRefresh = false) => {
@@ -1025,7 +1056,7 @@ function App() {
     if (prevStudyId.current === activeStudyId) return;
 
     prevStudyId.current = activeStudyId;
-    setGrades([]);
+    setSemesterGrades(null);
     setGradesPlanAlbum('');
     setGradesPlanSubjectFilters([]);
     setFinanceSnapshot({ ...EMPTY_FINANCE_SNAPSHOT });
@@ -1078,76 +1109,10 @@ function App() {
     [visibleGrades],
   );
 
-  const groupedGrades = useMemo(() => {
-    const grouped = new Map<string, { subject: string; finalGradeItem: Grade | null; others: Grade[]; emptyFromPlanFilter: boolean }>();
-
-    for (const g of effectiveVisibleGrades) {
-      const subject = extractGradeBaseSubject(g.subjectName);
-      if (!subject) continue;
-
-      let group = grouped.get(subject);
-      if (!group) {
-        group = { subject, finalGradeItem: null, others: [], emptyFromPlanFilter: false };
-        grouped.set(subject, group);
-      }
-
-      if (isFinalGradeType(g.type, g.subjectName)) {
-        if (!group.finalGradeItem) {
-          group.finalGradeItem = g;
-        } else {
-          group.others.push(g);
-        }
-      } else {
-        group.others.push(g);
-      }
-    }
-
-    const existingSubjects = new Set(
-      [...grouped.keys()]
-        .map((subject) => normalizePlanFilterString(subject))
-        .filter(Boolean),
-    );
-    const hiddenKeys = new Set(hiddenGradesPlanSubjectKeys);
-
-    for (const item of gradesPlanSubjectFilters) {
-      if (!item.key || hiddenKeys.has(item.key)) continue;
-
-      const subject = planSubjectFilterSubject(item);
-      const normalizedSubject = normalizePlanFilterString(subject);
-      if (!normalizedSubject || existingSubjects.has(normalizedSubject)) continue;
-
-      grouped.set(subject, {
-        subject,
-        finalGradeItem: null,
-        others: [],
-        emptyFromPlanFilter: true,
-      });
-      existingSubjects.add(normalizedSubject);
-    }
-
-    return [...grouped.values()]
-      .map((group) => {
-        const items = [...group.others].sort((a, b) => {
-          const aOrder = isFinalGradeType(a.type, a.subjectName) ? 0 : 1;
-          const bOrder = isFinalGradeType(b.type, b.subjectName) ? 0 : 1;
-          if (aOrder !== bOrder) return aOrder - bOrder;
-          return (a.type || '').localeCompare(b.type || '', 'pl');
-        });
-
-        const finalGrade = group.finalGradeItem?.grade?.trim() ? group.finalGradeItem.grade : '';
-        const allItems = group.finalGradeItem ? [group.finalGradeItem, ...items] : items;
-        const ects = allItems.reduce((max, item) => (item.weight > max ? item.weight : max), 0);
-        return {
-          subject: group.subject,
-          items,
-          finalGrade,
-          ects,
-          emptyFromPlanFilter: group.emptyFromPlanFilter,
-        };
-      })
-      .filter((group) => group.items.length > 0 || group.finalGrade.trim() || group.emptyFromPlanFilter)
-      .sort((a, b) => a.subject.localeCompare(b.subject, 'pl'));
-  }, [effectiveVisibleGrades, gradesPlanSubjectFilters, hiddenGradesPlanSubjectKeys]);
+  const ungradedCourses = useMemo(() => currentGradePlaceholders(
+    currentGradeSemester, effectiveVisibleGrades, gradesPlanSubjectFilters, hiddenGradesPlanSubjectKeys,
+  ), [currentGradeSemester, effectiveVisibleGrades, gradesPlanSubjectFilters, hiddenGradesPlanSubjectKeys]);
+  const groupedGrades = useMemo(() => groupGradeRows(effectiveVisibleGrades, ungradedCourses), [effectiveVisibleGrades, ungradedCourses]);
 
   useEffect(() => {
     setExpandedGradeSubjects(prev => {
@@ -1411,7 +1376,9 @@ function App() {
         t={t}
         gradesSummary={gradesSummary}
         gradesLoading={gradesLoading}
-        grades={effectiveVisibleGrades}
+        grades={[...effectiveVisibleGrades, ...ungradedCourses]}
+        previous={previousGradeSemester}
+        session={session}
         settings={settings}
         groupedGrades={groupedGrades}
         expandedGradeSubjects={expandedGradeSubjects}
@@ -1490,7 +1457,8 @@ function App() {
   }
 
   function renderSettings() {
-    return <SettingsScreen settings={settings} setSettings={setSettings} t={t} />;
+    return <SettingsScreen settings={settings} setSettings={setSettings} t={t}
+      planSyncBusy={fullPlanSyncBusy} onFullPlanSync={session ? () => void syncEntirePlan() : undefined} />;
   }
 
   function renderAbout() {
@@ -1786,7 +1754,8 @@ function App() {
           <header className="android-appbar plan-appbar">
             <div className="appbar-heading plan-appbar-heading">
               <h1>{t(SCREEN_I18N_KEY[screen])}</h1>
-              <span>{planLoading && <LoadingIndicator className="sync-indicator" />}{planLoading ? (settings.language === 'en' ? 'Syncing timetable…' : 'Synchronizacja planu…') : formatDataUpdatedAt(planUpdatedAt, settings.language)}</span>
+              <span>{planLoading && <LoadingIndicator className="sync-indicator" />}{planLoading ? (settings.language === 'en' ? 'Syncing timetable…' : 'Synchronizacja planu…') : !planSearchQ && isTimetableViewArchived(planWindow, planViewMode, planDate)
+                ? t('plan.archived') : formatDataUpdatedAt(planUpdatedAt, settings.language)}</span>
             </div>
             <div className="plan-appbar-range" aria-live="polite" aria-atomic="true">{visiblePlanResult?.headerLabel || planDate}</div>
             {renderAppBarActions()}

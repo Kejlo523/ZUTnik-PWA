@@ -16,7 +16,7 @@ import rateLimit from 'express-rate-limit';
 import { createStatsService } from './stats/service.mjs';
 import { createTimetableGateway } from './usos/timetable.mjs';
 import { createUsosReadCache } from './usos/read-cache.mjs';
-import { fetchUserPayments } from './usos/payments.mjs';
+import { fetchUserPayments, fetchUserRemittances } from './usos/payments.mjs';
 import { createUpstreamHeaders, runWithBrowserUserAgent } from './upstream-browser.mjs';
 import {
   REQUIRED_USOS_SCOPES,
@@ -25,7 +25,10 @@ import {
   mapCourseTests,
   mapCreditSummary,
   mapFinanceRecords,
-  mapGrades,
+  academicTermDates,
+  selectGradeTerms,
+  mapGradeSection,
+  mapGradeDistribution,
   mapInfoPayload,
   mapNewsItems,
   mapSemesters,
@@ -548,22 +551,6 @@ function sendUsosError(res, error) {
   return res.status(status).json({ error: getFriendlyUsosErrorMessage(status, error?.message || 'USOS API error') });
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function isUsosGatewayError(error) {
-  const status = Number(error?.status) || 0;
-  const message = String(error?.message || '').toLowerCase();
-  return [500, 502, 503, 504].includes(status)
-    || message.includes('bad gateway')
-    || message.includes('service unavailable')
-    || message.includes('temporarily overloading')
-    || message.includes('server is temporarily');
-}
-
 async function fetchUsosJsonSource(endpoint, {
   token = '',
   secret = '',
@@ -660,53 +647,12 @@ const PROGRAMME_FALLBACK_FIELDS = 'id|programme[id|name|description|mode_of_stud
 const PROGRAMME_MIN_FIELDS = 'id|programme|status|admission_date|is_primary|stages';
 const GRADE_FIELDS = 'value_symbol|passes|value_description|exam_id|exam_session_number|date_modified|date_acquisition|counts_into_average|grade_type_id';
 const COURSE_FIELDS = 'course_editions[course_id|course_name|term_id]|terms';
-const COURSE_WITH_GRADES_FIELDS = `course_editions[course_id|course_name|term_id|grades[${GRADE_FIELDS}]]|terms`;
-const GRADE_WITH_CONTEXT_FIELDS = `${GRADE_FIELDS}|course_edition[course_id|term_id|course[id|name|ects_credits_simplified]|ects_credits_simplified]|course[id|name|ects_credits_simplified]`;
 const CALENDAR_FIELDS = 'id|name|start_date|end_date|type|is_day_off';
 const NEWS_FIELDS = 'items[article[id|publication_date|title|headline_html|content_html|image_urls[720x405|360x203|original]]]|next_page|total';
 const SURVEY_FIELDS = 'id|survey_type|name|headline_html|start_date|end_date|can_i_fill_out|did_i_fill_out|group[course_unit[course_id|course_name|course[id|name]]]|lecturer[id|first_name|last_name]|faculty[id|name]|programme[id|name]';
 const CRSTEST_PARTICIPANT_FIELDS = 'course_edition[course_id|course_name|term_id|course[id|name]]|root[node_id|name|type]';
 const CRSTEST_NODE_FIELDS = 'node_id|root_id|parent_id|order|name|visible_for_students|type|points_min|points_max|points_precision|grade_type|subnodes';
 const CRSTEST_NODE_FALLBACK_FIELDS = 'node_id|root_id|parent_id|order|name|visible_for_students|type|subnodes';
-
-function hasGradeValue(entry) {
-  const rawValue = firstNonEmpty(
-    entry?.value_symbol,
-    entry?.value,
-    entry?.value_description?.pl,
-    entry?.value_description?.en,
-    entry?.value_description,
-    entry?.symbol,
-    entry?.grade?.value_symbol,
-    entry?.grade?.value,
-    entry?.grade?.value_description?.pl,
-    entry?.grade?.value_description?.en,
-    entry?.grade?.value_description,
-    entry?.grade?.symbol,
-  );
-  return Boolean(rawValue.trim());
-}
-
-function isGradeEntryLike(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  return hasGradeValue(entry)
-    || 'passes' in entry
-    || 'exam_id' in entry
-    || 'exam_session_number' in entry
-    || 'date_acquisition' in entry
-    || 'date_modified' in entry
-    || 'grade_type_id' in entry
-    || ('grade' in entry && typeof entry.grade === 'object');
-}
-
-function flattenGradeEntries(value) {
-  if (Array.isArray(value)) {
-    return value.flatMap((entry) => flattenGradeEntries(entry));
-  }
-  if (!value || typeof value !== 'object') return [];
-  if (isGradeEntryLike(value)) return [value];
-  return Object.values(value).flatMap((entry) => flattenGradeEntries(entry));
-}
 
 async function fetchStudentProgrammesRaw(token, secret) {
   const baseParams = {
@@ -748,17 +694,6 @@ async function fetchUsosUserAndProgrammes(token, secret, scopes = []) {
   return mapUserProfile(user, asArray(programmesRaw), scopes);
 }
 
-function getCourseIdsForTerm(coursesResponse, termId) {
-  const editions = coursesResponse?.course_editions?.[termId] ?? [];
-  return [...new Set(asArray(editions)
-    .map((edition) => firstNonEmpty(edition?.course?.id, edition?.course_id, edition?.id))
-    .filter(Boolean))];
-}
-
-function getCourseIdsForTerms(coursesResponse, termIds) {
-  return [...new Set(termIds.flatMap((termId) => getCourseIdsForTerm(coursesResponse, termId)))];
-}
-
 function getTermIdsForCourses(coursesResponse) {
   const ids = new Set();
   for (const term of asArray(coursesResponse?.terms)) {
@@ -774,157 +709,16 @@ function getTermIdsForCourses(coursesResponse) {
   return [...ids].sort((left, right) => left.localeCompare(right, 'pl'));
 }
 
-function latestGradeTermId(entry) {
-  const edition = entry?.course_edition && typeof entry.course_edition === 'object' ? entry.course_edition : {};
-  return firstNonEmpty(edition?.term_id, entry?.term_id);
-}
-
-function countGradesForTerm(gradesResponse, termId) {
-  const termGrades = gradesResponse?.[termId] && typeof gradesResponse[termId] === 'object' ? gradesResponse[termId] : {};
-  let count = 0;
-
-  for (const courseGradeData of Object.values(termGrades)) {
-    if (!courseGradeData || typeof courseGradeData !== 'object') continue;
-    count += flattenGradeEntries(courseGradeData.course_grades).filter(hasGradeValue).length;
-    const unitGrades = courseGradeData.course_units_grades && typeof courseGradeData.course_units_grades === 'object'
-      ? courseGradeData.course_units_grades
-      : {};
-    for (const entries of Object.values(unitGrades)) {
-      count += flattenGradeEntries(entries).filter(hasGradeValue).length;
-    }
-  }
-
-  return count;
-}
-
-function countGradesForTerms(gradesResponse, termIds) {
-  return termIds.reduce((total, termId) => total + countGradesForTerm(gradesResponse, termId), 0);
-}
-
-async function fetchGradesTerms2(token, secret, termIds, courseIds) {
-  const termIdsParam = Array.isArray(termIds) ? termIds.join('|') : firstNonEmpty(termIds);
-  const courseIdsParam = Array.isArray(courseIds) ? courseIds.join('|') : firstNonEmpty(courseIds);
+async function fetchGradesTerms2(token, secret, termIds) {
   return fetchUsosJson('services/grades/terms2', {
     token,
     secret,
     tokenMode: 'required',
     params: {
-      term_ids: termIdsParam,
-      ...(courseIdsParam ? { course_ids: courseIdsParam } : {}),
+      term_ids: termIds.join('|'),
       fields: GRADE_FIELDS,
     },
   });
-}
-
-async function tryFetchGradesTerms2(token, secret, termIds, courseIds) {
-  const fetchWithGatewayRetries = async (scopedCourseIds) => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      try {
-        return await fetchGradesTerms2(token, secret, termIds, scopedCourseIds);
-      } catch (error) {
-        if (!isUsosGatewayError(error)) throw error;
-        if (attempt === 0) await sleep(750);
-      }
-    }
-    return null;
-  };
-
-  const scoped = await fetchWithGatewayRetries(courseIds);
-  if (scoped) return scoped;
-
-  if (Array.isArray(courseIds) && courseIds.length > 0) {
-    const unscoped = await fetchWithGatewayRetries([]);
-    if (unscoped) return unscoped;
-  }
-
-  return {};
-}
-
-async function fetchCourseEditionGradesByCourse(token, secret, termId, courseIds) {
-  const pairs = await Promise.all(courseIds.map(async (courseId) => {
-    try {
-      const data = await fetchUsosJson('services/grades/course_edition2', {
-        token,
-        secret,
-        tokenMode: 'required',
-        params: {
-          course_id: courseId,
-          term_id: termId,
-          fields: GRADE_FIELDS,
-        },
-      });
-      return [courseId, data];
-    } catch {
-      return [courseId, null];
-    }
-  }));
-
-  return {
-    [termId]: Object.fromEntries(pairs.filter(([, data]) => data)),
-  };
-}
-
-async function fetchGradesCoursesResponse(token, secret, activeTermsOnly) {
-  const fieldSelectors = [COURSE_WITH_GRADES_FIELDS, COURSE_FIELDS];
-  let gatewayError = null;
-
-  for (let index = 0; index < fieldSelectors.length; index += 1) {
-    try {
-      return await fetchUsosJson('services/courses/user', {
-        token,
-        secret,
-        tokenMode: 'required',
-        params: {
-          fields: fieldSelectors[index],
-          active_terms_only: activeTermsOnly,
-        },
-      });
-    } catch (error) {
-      if (isUsosGatewayError(error)) {
-        gatewayError = error;
-        continue;
-      }
-      if (index === 0) continue;
-      throw error;
-    }
-  }
-
-  if (gatewayError) return null;
-  return null;
-}
-
-function mergeGradesResponse(target, source) {
-  if (!source || typeof source !== 'object') return target;
-  for (const [termId, termData] of Object.entries(source)) {
-    if (!termId || !termData || typeof termData !== 'object') continue;
-    target[termId] = {
-      ...(target[termId] && typeof target[termId] === 'object' ? target[termId] : {}),
-      ...termData,
-    };
-  }
-  return target;
-}
-
-async function resolveGradesForTerms(token, secret, termIds, coursesResponse) {
-  const courseIds = getCourseIdsForTerms(coursesResponse, termIds);
-  const gradesResponse = await tryFetchGradesTerms2(token, secret, termIds.join('|'), courseIds);
-  if (countGradesForTerms(gradesResponse, termIds) > 0) {
-    return gradesResponse;
-  }
-
-  const merged = {};
-  await Promise.all(termIds.map(async (termId) => {
-    const termCourseIds = getCourseIdsForTerm(coursesResponse, termId);
-    if (!termCourseIds.length) return;
-    const data = await fetchCourseEditionGradesByCourse(token, secret, termId, termCourseIds);
-    mergeGradesResponse(merged, data);
-  }));
-
-  if (countGradesForTerms(merged, termIds) > 0) {
-    return merged;
-  }
-
-  return Object.keys(gradesResponse || {}).length ? gradesResponse : merged;
 }
 
 function hasUsosScope(scopes, scope) {
@@ -1262,46 +1056,62 @@ app.post('/api/usos/semesters', async (req, res) => {
 app.post('/api/usos/grades', async (req, res) => {
   try {
     const { token, secret } = getUsosCredentials(req);
-    const termId = firstNonEmpty(req.body?.termId);
-    const activeTermsOnly = termId ? 'false' : 'true';
-
-    const coursesResponse = await fetchGradesCoursesResponse(token, secret, activeTermsOnly);
-    if (!coursesResponse) {
-      return res.json({
-        grades: [],
-        temporaryUnavailable: true,
-        error: 'USOS jest teraz chwilowo niedostępny. Spróbuj ponownie za chwilę.',
-      });
-    }
-
-    const termIds = termId ? [termId] : getTermIdsForCourses(coursesResponse);
-    if (!termIds.length) {
-      return res.json({ grades: [] });
-    }
-    const [ectsResponse, gradesTermsResponse] = await Promise.all([
-      fetchUsosJson('services/courses/user_ects_points', {
-        token,
-        secret,
-        tokenMode: 'required',
-      }).catch(() => ({})),
-      resolveGradesForTerms(token, secret, termIds, coursesResponse),
-    ]);
-    const latestGrades = termId || countGradesForTerms(gradesTermsResponse, termIds) > 0
-      ? []
-      : await fetchUsosJson('services/grades/latest', {
-          token,
-          secret,
-          tokenMode: 'required',
-          params: {
-            days: '4000',
-            fields: GRADE_WITH_CONTEXT_FIELDS,
-          },
-        }).then((items) => asArray(items).filter((entry) => termIds.includes(latestGradeTermId(entry)))).catch(() => []);
-    const grades = mapGrades({ termId, termIds, coursesResponse, ectsResponse, gradesResponse: gradesTermsResponse, latestGrades });
-
-    return res.json({
-      grades,
+    const credentials = { token, secret, tokenMode: 'required' };
+    const courses = await fetchUsosJson('services/courses/user', {
+      ...credentials, params: { fields: COURSE_FIELDS, active_terms_only: 'false' },
     });
+    if (!courses?.course_editions || typeof courses.course_editions !== 'object') {
+      throw Object.assign(new Error('Niepoprawna lista przedmiotów USOS.'), { status: 502 });
+    }
+    const terms = new Map(asArray(courses?.terms).map(academicTermDates).filter(Boolean).map((term) => [term.id, term]));
+    const missing = getTermIdsForCourses(courses).filter((id) => !terms.has(id));
+    if (missing.length) {
+      const dates = await fetchUsosJson('services/terms/terms', {
+        ...credentials, params: { term_ids: missing.join('|'), fields: 'id|start_date|finish_date' },
+      });
+      for (const id of missing) {
+        const term = academicTermDates({ ...dates?.[id], id });
+        if (term) terms.set(term.id, term);
+      }
+    }
+    if (!terms.size && getTermIdsForCourses(courses).length) {
+      throw Object.assign(new Error('Brak dat semestrów w odpowiedzi USOS.'), { status: 502 });
+    }
+    const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Warsaw', year: 'numeric', month: '2-digit', day: '2-digit' }).format();
+    const explicit = firstNonEmpty(req.body?.termId);
+    const { current, previous } = explicit
+      ? { current: terms.get(explicit) ?? null, previous: null }
+      : selectGradeTerms([...terms.values()], today);
+    const ids = [current?.id, previous?.id].filter(Boolean);
+    if (!ids.length) return res.json({ grades: [], current: null, previous: null });
+
+    const [grades, ects] = await Promise.all([
+      fetchGradesTerms2(token, secret, ids),
+      fetchUsosJson('services/courses/user_ects_points', credentials).catch(() => ({})),
+    ]);
+    if (ids.some((id) => !grades?.[id] || typeof grades[id] !== 'object' || Array.isArray(grades[id]))) {
+      throw Object.assign(new Error('Niepoprawne oceny semestru z USOS.'), { status: 502 });
+    }
+    const currentSection = mapGradeSection(current, courses, ects, grades);
+    return res.json({
+      grades: currentSection?.grades ?? [],
+      current: currentSection,
+      previous: mapGradeSection(previous, courses, ects, grades),
+    });
+  } catch (error) {
+    return sendUsosError(res, error);
+  }
+});
+
+app.post('/api/usos/grades/distribution', async (req, res) => {
+  try {
+    const { token, secret } = getUsosCredentials(req);
+    const id = firstNonEmpty(req.body?.examId);
+    if (!/^[\w.:-]{1,120}$/.test(id)) return res.status(400).json({ error: 'Nieprawidłowy identyfikator protokołu.' });
+    const data = await fetchUsosJson('services/examrep/exam', {
+      token, secret, tokenMode: 'required', params: { id, fields: 'grades_distribution' },
+    });
+    return res.json({ distribution: mapGradeDistribution(data) });
   } catch (error) {
     return sendUsosError(res, error);
   }
@@ -1354,8 +1164,12 @@ app.post('/api/usos/course-tests', async (req, res) => {
 app.post('/api/usos/finance', async (req, res) => {
   try {
     const { token, secret } = getUsosCredentials(req);
-    const payments = await fetchUserPayments(fetchUsosJson, { token, secret });
-    return res.json({ records: mapFinanceRecords(payments) });
+    const credentials = { token, secret };
+    const [payments, remittances] = await Promise.all([
+      fetchUserPayments(fetchUsosJson, credentials),
+      fetchUserRemittances(fetchUsosJson, credentials),
+    ]);
+    return res.json({ records: mapFinanceRecords(payments, remittances) });
   } catch (error) {
     return sendUsosError(res, error);
   }

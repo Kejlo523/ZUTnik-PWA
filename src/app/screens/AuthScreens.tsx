@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { loadHomeTiles, type HomeTile } from '../../services/homeTiles';
 import type { SessionData } from '../../types';
 import type { DrawerScreenKey, TranslateFn } from '../viewTypes';
-import { LOGO_SRC } from '../constants';
+import { HOME_LOGO_SRC, LOGO_SRC } from '../constants';
 import { Ic } from '../ui';
 
 interface LoginScreenProps {
@@ -67,7 +67,7 @@ export function HomeScreen({ session, studyLabel, t, openScreen, onSearch }: Hom
     <div className="home-scroll-content">
       <div className="home-hero-card">
         <span className="home-hero-rail" aria-hidden />
-        <img src={LOGO_SRC} alt="" className="home-hero-logo" />
+        <img src={HOME_LOGO_SRC} alt="" className="home-hero-logo" />
         <div className="home-hero-copy"><div className="home-hero-hello">{t('home.hello')}</div>
           <div className="home-hero-name">{firstName}</div>{studyLabel && <div className="home-hero-study">{studyLabel}</div>}
         </div>

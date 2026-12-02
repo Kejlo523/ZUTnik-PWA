@@ -1,4 +1,4 @@
-import { useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
 
 import type {
   CalendarEvent,
@@ -6,6 +6,8 @@ import type {
   ElsCard,
   FinanceRecord,
   Grade,
+  GradeDistributionEntry,
+  GradeSemesterSection,
   SessionData,
   Study,
   StudyDetails,
@@ -13,8 +15,11 @@ import type {
 } from '../../types';
 import type { AppSettings } from '../../services/storage';
 import type { GroupedGradeView, TranslateFn } from '../viewTypes';
-import { fmtDec, gradeCorrectionLabel, gradeTone, initials, isFinalGradeType } from '../helpers';
-import { Ic, Select } from '../ui';
+import { collapseCorrectedGrades, fmtDec, gradeCorrectionLabel, gradeTone, initials, isFinalGradeType } from '../helpers';
+import { Ic, Select, Spinner } from '../ui';
+import { Sheet } from '../components/Sheet';
+import { groupGradeRows } from '../gradeSemesters';
+import { fetchGradeDistribution } from '../../services/api';
 import { FinanceLoadingSkeleton, GradeMetrics, GradesLoadingSkeleton, InfoMainLoadingSkeleton } from './ScreenLoaders';
 import { useLoadingReveal } from '../../hooks/useLoadingReveal';
 
@@ -22,6 +27,7 @@ type FinanceFilterKey = 'all' | 'due' | 'paid' | 'overpaid';
 type FinanceStatusKey = 'due' | 'paid' | 'overpaid' | 'unknown';
 
 function getFinanceStatus(record: FinanceRecord): FinanceStatusKey {
+  if (record.status) return record.status;
   if (record.balanceValue < -0.0001) return 'due';
   if (record.balanceValue > 0.0001) return 'overpaid';
   if (Math.abs(record.balanceValue) <= 0.0001 && record.paidValue > 0.0001) return 'paid';
@@ -87,31 +93,26 @@ function sortFinanceRecords(records: FinanceRecord[]): FinanceRecord[] {
   });
 }
 
-function formatFinanceMoneyText(value: string | null): string {
-  if (!value) return '';
-
-  const normalized = value.trim();
-  const compact = normalized
-    .replace(/\s+/g, '')
-    .replace(/zl/gi, '')
-    .replace(/zł/gi, '')
-    .trim();
-
-  if (/^[-+]?\d+(?:[.,]\d+)?$/.test(compact)) {
-    return `${compact.replace('.', ',')} zł`;
-  }
-  if (/z[lł]/i.test(normalized)) {
-    return normalized.replace(/zl/gi, 'zł');
-  }
-  return normalized;
+function formatFinanceValue(value: number, language: AppSettings['language'], currency = 'PLN'): string {
+  const amount = new Intl.NumberFormat(language === 'en' ? 'en-GB' : 'pl-PL', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(value);
+  return currency ? `${amount} ${currency === 'PLN' ? 'zł' : currency}` : amount;
 }
 
-function formatFinanceValue(value: number, language: AppSettings['language']): string {
-  const hasFraction = Math.abs(value - Math.round(value)) > 0.0001;
-  return `${new Intl.NumberFormat(language === 'en' ? 'en-GB' : 'pl-PL', {
-    minimumFractionDigits: hasFraction ? 2 : 0,
-    maximumFractionDigits: 2,
-  }).format(value)} zł`;
+function financeAmount(record: FinanceRecord): { value: number; label: string; line: string } | null {
+  const status = getFinanceStatus(record);
+  if (record.kind === 'remittance' && record.amountText != null) {
+    return { value: record.amountValue, label: 'finance.labelPaid', line: 'finance.linePaid' };
+  }
+  if (status === 'due') {
+    return { value: Math.abs(record.balanceValue), label: 'finance.labelOutstanding', line: 'finance.lineOutstanding' };
+  }
+  if (status === 'overpaid') {
+    return { value: record.balanceValue, label: 'finance.statusOverpaid', line: 'finance.lineOverpaid' };
+  }
+  return null;
 }
 
 function formatFinanceNoticeDate(timestamp: number, language: AppSettings['language']): string {
@@ -182,21 +183,19 @@ function formatFinanceLine(template: string, value: string): string {
   return template.replace('{{value}}', value);
 }
 
-function buildFinanceDetailsText(record: FinanceRecord, t: TranslateFn): string {
+function buildFinanceDetailsText(record: FinanceRecord, language: AppSettings['language'], t: TranslateFn): string {
   const lines = [record.title || t('finance.recordFallback')];
-
-  if (record.amountText) lines.push(formatFinanceLine(t('finance.lineAmount'), formatFinanceMoneyText(record.amountText)));
-  if (record.paidText) lines.push(formatFinanceLine(t('finance.linePaid'), formatFinanceMoneyText(record.paidText)));
+  const amount = financeAmount(record);
+  if (amount) lines.push(formatFinanceLine(t(amount.line), formatFinanceValue(amount.value, language, record.currency)));
+  if (record.kind === 'remittance' && record.balanceValue > 0) {
+    lines.push(formatFinanceLine(t('finance.lineOverpaid'), formatFinanceValue(record.balanceValue, language, record.currency)));
+  }
   if (record.dueDateText) lines.push(formatFinanceLine(t('finance.lineDueDate'), record.dueDateText));
   if (record.paidDateText) lines.push(formatFinanceLine(t('finance.linePaidDate'), record.paidDateText));
-  if (record.balanceText) lines.push(formatFinanceLine(t('finance.lineBalance'), formatFinanceMoneyText(record.balanceText)));
 
   const account = getFinanceCopyableAccount(record.accountText);
-  if (account) {
-    lines.push(formatFinanceLine(t('finance.lineAccount'), account));
-  }
-
-  return lines.filter(Boolean).join('\n');
+  if (account) lines.push(formatFinanceLine(t('finance.lineAccount'), account));
+  return lines.join('\n');
 }
 
 function formatNullableNumber(value: number | null | undefined, fractionDigits = 1): string {
@@ -212,6 +211,8 @@ interface GradesScreenProps {
   gradesSummary: { avg: string; ectsSem: string; ectsTotal: string };
   gradesLoading: boolean;
   grades: Grade[];
+  previous: GradeSemesterSection | null;
+  session: SessionData | null;
   settings: AppSettings;
   groupedGrades: GroupedGradeView[];
   expandedGradeSubjects: Record<string, boolean>;
@@ -219,11 +220,21 @@ interface GradesScreenProps {
 }
 
 export function GradesScreen({
-  t, gradesSummary, gradesLoading, grades, settings, groupedGrades,
+  t, gradesSummary, gradesLoading, grades, previous, session, settings, groupedGrades,
   expandedGradeSubjects, setExpandedGradeSubjects,
 }: GradesScreenProps) {
-  const showSkeleton = gradesLoading && grades.length === 0;
+  const [expandedSemester, setExpandedSemester] = useState<string | null>(null);
+  const [previousGroups, setPreviousGroups] = useState<Record<string, boolean>>({});
+  const [distributionGrade, setDistributionGrade] = useState<Grade | null>(null);
+  const archived = useMemo(() => collapseCorrectedGrades(previous?.grades ?? []), [previous]);
+  const archivedGroups = useMemo(() => groupGradeRows(archived), [archived]);
+  const previousOpen = Boolean(previous && expandedSemester === previous.id);
+  const showSkeleton = gradesLoading && grades.length === 0 && !previous;
   const revealRef = useLoadingReveal<HTMLDivElement>(showSkeleton);
+  const distributionButton = (grade: Grade | null) => session && grade?.examId && grade.grade.trim()
+    ? <button type="button" className="grade-distribution-button secondary-btn"
+        onClick={() => setDistributionGrade(grade)}><Ic n="stats" />{t('grades.distribution')}</button>
+    : null;
   const gradeText = (grade: string) => grade.trim() || t('grades.missingGradeShort');
   const gradeTypeText = (grade: Grade) => isFinalGradeType(grade.type, grade.subjectName)
     ? t('grades.finalGrade') : grade.type || t('grades.component');
@@ -235,13 +246,12 @@ export function GradesScreen({
     return type;
   };
   const hasContent = settings.gradesGrouping ? groupedGrades.length > 0 : grades.length > 0;
-  return <section className="screen grades-screen" aria-busy={gradesLoading}>
-    <GradeMetrics summary={gradesSummary} t={t} />
-    {showSkeleton ? <GradesLoadingSkeleton /> : <div className="grades-surface" ref={revealRef}>
-      {!gradesLoading && !hasContent && <div className="empty-state"><Ic n="grade" /><p>{t('grades.noGrades')}</p></div>}
+  const renderList = (rows: Grade[], groups: GroupedGradeView[], prefix: string,
+    expanded: Record<string, boolean>, setExpanded: Dispatch<SetStateAction<Record<string, boolean>>>) => (
       <div className="list-stack">
-        {settings.gradesGrouping ? groupedGrades.map(({ subject, items, finalGrade, ects, emptyFromPlanFilter }) => {
-          const isOpen = !!expandedGradeSubjects[subject];
+        {settings.gradesGrouping ? groups.map(({ subject, items, finalGrade, finalGradeItem, ects, emptyFromPlanFilter }) => {
+          const isOpen = !!expanded[subject];
+          const detailId = `grade-details-${prefix}-${encodeURIComponent(subject)}`;
           const canExpand = items.length > 0;
           const previewItems = items.slice(0, 3);
           const overflow = Math.max(0, items.length - previewItems.length);
@@ -249,8 +259,8 @@ export function GradesScreen({
           const hasFinal = !!finalGrade.trim();
           return <div className="grade-subject" key={subject}>
             <button type="button" className={`grade-group${isOpen ? ' is-open' : ''}${emptyFromPlanFilter ? ' is-empty-from-plan' : ''}`}
-              onClick={() => { if (canExpand) setExpandedGradeSubjects((prev) => ({ ...prev, [subject]: !prev[subject] })); }}
-              aria-expanded={canExpand && isOpen} aria-controls={canExpand ? `grade-details-${encodeURIComponent(subject)}` : undefined} aria-disabled={!canExpand}>
+              onClick={() => { if (canExpand) setExpanded((prev) => ({ ...prev, [subject]: !prev[subject] })); }}
+              aria-expanded={canExpand && isOpen} aria-controls={canExpand ? detailId : undefined} aria-disabled={!canExpand}>
               <div className={`grade-group-head${canExpand ? '' : ' no-expand'}`}>
                 <div className="grade-group-head-main"><div className="grade-group-name">{subject}</div></div>
                 <div className="grade-group-side">
@@ -271,28 +281,80 @@ export function GradesScreen({
                 {overflow > 0 && <span className="grade-preview-item"><span className="grade-preview-type is-placeholder" /><span className="grade-preview-pill count">+{overflow}</span>{hasCorrection && <span className="grade-preview-correction is-placeholder" />}</span>}
               </div>}
             </button>
-            {canExpand && <div id={`grade-details-${encodeURIComponent(subject)}`} className={`grade-group-items-wrap ${isOpen ? 'open' : ''}`} hidden={!isOpen}>
+            {distributionButton(finalGradeItem)}
+            {canExpand && <div id={detailId} className={`grade-group-items-wrap ${isOpen ? 'open' : ''}`} hidden={!isOpen}>
               <div className="grade-group-items">{items.map((grade, index) => <div key={index} className="grade-row">
                 <span className={`grade-pill ${gradeTone(grade.grade)}`}>{gradeText(grade.grade)}</span>
                 <div className="grade-info"><div className="grade-type-chip">{gradeTypeText(grade)}</div>
                   {gradeCorrectionLabel(grade) && <span className="grade-correction-note">{gradeCorrectionLabel(grade)}</span>}
                   {grade.date && <div className="grade-date-teacher">{grade.date}</div>}
                   {grade.teacher && <div className="grade-date-teacher grade-date-teacher-secondary">{grade.teacher}</div>}
+                  {distributionButton(grade)}
                 </div>
               </div>)}</div>
             </div>}
           </div>;
-        }) : grades.map((grade, index) => <div key={`flat-${index}-${grade.subjectName}`} className="grade-row grade-row-flat">
+        }) : rows.map((grade, index) => <div key={`flat-${index}-${grade.subjectName}`} className="grade-row grade-row-flat">
           <div className="grade-flat-top"><div className="grade-flat-subject">{grade.subjectName || t('grades.subject')}</div><span className={`grade-pill ${gradeTone(grade.grade)}`}>{gradeText(grade.grade)}</span></div>
-          <div className="grade-flat-meta"><div className="grade-type-chip">{gradeTypeText(grade)}</div>
+          <div className="grade-flat-meta"><div className="grade-type-chip">{grade.grade.trim() ? gradeTypeText(grade) : t('grades.noGradesShort')}</div>
             {gradeCorrectionLabel(grade) && <span className="grade-correction-note">{gradeCorrectionLabel(grade)}</span>}
             {(grade.date || grade.teacher) && <div className="grade-date-teacher">{grade.date || '–'}{grade.teacher ? ` · ${grade.teacher}` : ''}</div>}
             {grade.weight > 0 && <div className="grade-ects-chip">{fmtDec(grade.weight, 1)} ECTS</div>}
           </div>
+          {distributionButton(grade)}
         </div>)}
       </div>
+  );
+  return <section className="screen grades-screen" aria-busy={gradesLoading}>
+    <GradeMetrics summary={gradesSummary} t={t} />
+    {showSkeleton ? <GradesLoadingSkeleton /> : <div className="grades-surface" ref={revealRef}>
+      {!gradesLoading && !hasContent && <div className="empty-state"><Ic n="grade" /><p>{t('grades.noCurrentGrades')}</p></div>}
+      {renderList(grades, groupedGrades, 'current', expandedGradeSubjects, setExpandedGradeSubjects)}
+      {previous && <div className="grades-semester-archive">
+        <button type="button" className="secondary-btn grades-archive-toggle" aria-expanded={previousOpen}
+          aria-controls="grades-archive" onClick={() => {
+            if (!previousOpen) setPreviousGroups({});
+            setExpandedSemester(previousOpen ? null : previous.id);
+          }}>
+          {t(previousOpen ? 'grades.hidePrevious' : 'grades.showPrevious')}<Ic n={previousOpen ? 'minus' : 'chevR'} />
+        </button>
+        <div id="grades-archive" hidden={!previousOpen}>
+          {previousOpen && (archived.length ? renderList(archived, archivedGroups, 'previous', previousGroups, setPreviousGroups)
+            : <p className="grade-date-teacher">{t('grades.noPreviousGrades')}</p>)}
+        </div>
+      </div>}
     </div>}
+    {distributionGrade && session && <GradeDistributionSheet session={session} grade={distributionGrade} t={t}
+      onClose={() => setDistributionGrade(null)} />}
   </section>;
+}
+
+function GradeDistributionSheet({ session, grade, t, onClose }: {
+  session: SessionData; grade: Grade; t: TranslateFn; onClose: () => void;
+}) {
+  const [distribution, setDistribution] = useState<GradeDistributionEntry[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let current = true;
+    void fetchGradeDistribution(session, grade.examId!).then(
+      (entries) => { if (current) setDistribution(entries); },
+      () => { if (current) setFailed(true); },
+    );
+    return () => { current = false; };
+  }, [session, grade.examId]);
+  return <Sheet title={t('grades.distribution')} onClose={onClose}>
+    <p>{grade.subjectName}</p>
+    {failed ? <p role="status">{t('grades.distributionError')}</p>
+      : !distribution ? <Spinner text={t('grades.distributionLoading')} />
+      : !distribution.length ? <p>{t('grades.distributionEmpty')}</p>
+      : <ul className="grade-distribution-chart">{distribution.map(({ grade: symbol, percentage }, index) => (
+        <li key={`${symbol}-${index}`} className={symbol.replace(',', '.') === grade.grade.replace(',', '.') ? 'your-grade' : ''}>
+          <span>{symbol}</span>
+          <div className="grade-distribution-track" aria-hidden="true"><span style={{ width: `${percentage}%` }} /></div>
+          <strong>{fmtDec(percentage, Number.isInteger(percentage) ? 0 : 1)}%</strong>
+        </li>
+      ))}</ul>}
+  </Sheet>;
 }
 
 interface FinanceScreenProps {
@@ -322,27 +384,33 @@ export function FinanceScreen({
 }: FinanceScreenProps) {
   const [filter, setFilter] = useState<FinanceFilterKey>('all');
   const [noticeOpen, setNoticeOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
 
   const summary = useMemo(() => {
-    let dueTotal = 0;
-    let paidTotal = 0;
-    let overpaidTotal = 0;
+    const totals = new Map<string, { due: number; paid: number; overpaid: number }>();
     let openItems = 0;
-
     for (const record of financeRecords) {
-      paidTotal += Math.max(0, record.paidValue);
-
+      const currency = record.currency ?? 'PLN';
+      const total = totals.get(currency) ?? { due: 0, paid: 0, overpaid: 0 };
+      total.paid += Math.max(0, record.paidValue);
       const status = getFinanceStatus(record);
       if (status === 'due') {
-        dueTotal += Math.abs(record.balanceValue);
+        total.due += Math.abs(record.balanceValue);
         openItems += 1;
       } else if (status === 'overpaid') {
-        overpaidTotal += record.balanceValue;
+        total.overpaid += record.balanceValue;
       }
+      totals.set(currency, total);
     }
-
-    return { dueTotal, paidTotal, overpaidTotal, openItems };
+    return { totals, openItems };
   }, [financeRecords]);
+
+  const totalText = (key: 'due' | 'paid' | 'overpaid') => {
+    const entries = [...summary.totals].filter(([, values]) => values[key] > 0);
+    return entries.length
+      ? entries.map(([currency, values]) => formatFinanceValue(values[key], language, currency)).join(' · ')
+      : formatFinanceValue(0, language, summary.totals.keys().next().value);
+  };
 
   const filteredRecords = useMemo(() => (
     sortFinanceRecords(financeRecords.filter((record) => matchesFinanceFilter(record, filter)))
@@ -372,7 +440,7 @@ export function FinanceScreen({
 
   const handleCopyDetails = async (record: FinanceRecord) => {
     try {
-      await copyTextToClipboard(buildFinanceDetailsText(record, t));
+      await copyTextToClipboard(buildFinanceDetailsText(record, language, t));
       onToast(t('finance.copyDetailsSuccess'));
     } catch {
       onToast(t('finance.copyFailed'));
@@ -415,11 +483,11 @@ export function FinanceScreen({
               <div className="metrics-row finance-summary-grid">
                 <div className="metric-card">
                   <div className="metric-label">{t('finance.summaryDue')}</div>
-                  <div className="metric-value">{formatFinanceValue(summary.dueTotal, language)}</div>
+                  <div className="metric-value">{totalText('due')}</div>
                 </div>
                 <div className="metric-card">
                   <div className="metric-label">{t('finance.summaryPaid')}</div>
-                  <div className="metric-value">{formatFinanceValue(summary.paidTotal, language)}</div>
+                  <div className="metric-value">{totalText('paid')}</div>
                 </div>
                 <div className="metric-card">
                   <div className="metric-label">{t('finance.summaryOpen')}</div>
@@ -427,7 +495,7 @@ export function FinanceScreen({
                 </div>
                 <div className="metric-card">
                   <div className="metric-label">{t('finance.summaryOverpaid')}</div>
-                  <div className="metric-value">{formatFinanceValue(summary.overpaidTotal, language)}</div>
+                  <div className="metric-value">{totalText('overpaid')}</div>
                 </div>
               </div>
             </div>
@@ -478,11 +546,13 @@ export function FinanceScreen({
                 {filteredRecords.map((record, index) => {
                   const status = getFinanceStatus(record);
                   const account = getFinanceCopyableAccount(record.accountText);
-                  const hasMeta = Boolean(record.paidText || record.dueDateText || record.paidDateText);
+                  const hasMeta = Boolean(record.dueDateText || record.paidDateText);
+                  const amount = financeAmount(record);
+                  const showUnsettled = record.kind === 'remittance' && record.balanceValue > 0;
 
                   return (
                     <article
-                      key={`${record.title || 'finance'}-${record.dueDateText || record.paidDateText || index}`}
+                      key={record.recordId || `${record.title || 'finance'}-${record.dueDateText || record.paidDateText || index}`}
                       className="finance-record-card"
                     >
                       <div className="finance-record-top">
@@ -492,29 +562,19 @@ export function FinanceScreen({
                         </div>
                       </div>
 
-                      <div className="finance-record-metrics">
-                        {record.amountText && (
-                          <div className="metric-card finance-record-metric">
-                            <div className="metric-label">{t('finance.labelAmount')}</div>
-                            <div className="metric-value">{formatFinanceMoneyText(record.amountText)}</div>
-                          </div>
-                        )}
-                        {record.balanceText && (
-                          <div className={`metric-card finance-record-metric finance-balance-card ${status}`}>
-                            <div className="metric-label">{t('finance.labelBalance')}</div>
-                            <div className="metric-value">{formatFinanceMoneyText(record.balanceText)}</div>
-                          </div>
-                        )}
-                      </div>
+                      {(amount || showUnsettled) && <div className="finance-record-metrics">
+                        {amount && <div className="metric-card finance-record-metric">
+                          <div className="metric-label">{t(amount.label)}</div>
+                          <div className="metric-value finance-record-amount">{formatFinanceValue(amount.value, language, record.currency)}</div>
+                        </div>}
+                        {showUnsettled && <div className="metric-card finance-record-metric">
+                          <div className="metric-label">{t('finance.statusOverpaid')}</div>
+                          <div className="metric-value">{formatFinanceValue(record.balanceValue, language, record.currency)}</div>
+                        </div>}
+                      </div>}
 
                       {hasMeta && (
                         <div className="finance-meta-card">
-                          {record.paidText && (
-                            <div className="finance-meta-row">
-                              <span>{t('finance.labelPaid')}</span>
-                              <strong>{formatFinanceMoneyText(record.paidText)}</strong>
-                            </div>
-                          )}
                           {record.dueDateText && (
                             <div className="finance-meta-row">
                               <span>{t('finance.labelDueDate')}</span>
@@ -536,27 +596,19 @@ export function FinanceScreen({
                           className="finance-account-card"
                           onClick={() => void handleCopyAccount(record)}
                         >
-                          <span className="finance-account-label">{t('finance.labelAccount')}</span>
+                          <span className="finance-account-head"><span className="finance-account-label">{t('finance.labelAccount')}</span>
+                            <span className="finance-account-copy">{t('finance.copyAccount')}</span></span>
                           <span className="finance-account-value">{formatFinanceAccount(record.accountText)}</span>
                         </button>
                       )}
 
                       <div className="finance-record-actions">
-                        <button
-                          type="button"
-                          className="finance-action-btn"
-                          onClick={() => void handleCopyAccount(record)}
-                          disabled={!account}
-                        >
-                          {t('finance.copyAccount')}
-                        </button>
-                        <button
-                          type="button"
-                          className="finance-action-btn"
-                          onClick={() => void handleCopyDetails(record)}
-                        >
+                        <button type="button" className="finance-action-btn" onClick={() => void handleCopyDetails(record)}>
                           {t('finance.copyDetails')}
                         </button>
+                        {status === 'due' && <button type="button" className="finance-action-btn" onClick={() => setQrOpen(true)}>
+                          {t('finance.paymentQr')}
+                        </button>}
                       </div>
                     </article>
                   );
@@ -592,6 +644,10 @@ export function FinanceScreen({
           </div>
         </>
       )}
+      {qrOpen && <Sheet title={t('finance.paymentQr')} onClose={() => setQrOpen(false)}>
+        <p>{t('finance.paymentQrSteps')}</p>
+        <a className="secondary-btn" href="https://usosweb.zut.edu.pl/" target="_blank" rel="noopener noreferrer">{t('finance.openUsosweb')}</a>
+      </Sheet>}
     </section>
   );
 }

@@ -15,6 +15,7 @@ export interface GroupedGradeView {
   subject: string;
   items: Grade[];
   finalGrade: string;
+  finalGradeItem: Grade | null;
   ects: number;
   emptyFromPlanFilter?: boolean;
 }

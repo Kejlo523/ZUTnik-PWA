@@ -108,7 +108,7 @@ textarea { resize: vertical; }
 /* Start */
 .home-hero-card { display: flex; gap: 14px; align-items: center; min-height: 82px; margin-bottom: 26px; }
 .home-hero-rail { width: 3px; height: 56px; flex-shrink: 0; background: var(--mz-primary); }
-.home-hero-logo { width: 40px; height: 40px; object-fit: contain; }
+.home-hero-logo { width: 40px; height: 40px; padding: 6px; flex: none; object-fit: contain; }
 .home-hero-copy { min-width: 0; }
 .home-hero-hello, .home-hero-name { display: inline; font: 700 25px/1.15 var(--font-display); }
 .home-hero-hello { margin-right: 6px; }
@@ -782,3 +782,23 @@ details[open] > summary svg { transform: rotate(90deg); }
   .loading-indicator > i:nth-child(2) { transform: scaleY(1); }
   .loading-indicator > i:nth-child(3) { transform: scaleY(.4); }
 }
+
+
+.finance-account-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.finance-account-copy { color: var(--mz-primary); font-size: 0.75rem; }
+.finance-record-metric .finance-record-amount { font-size: 1.65rem; }
+.finance-summary-grid .metric-value { font-size: clamp(14px, 4.2vw, 20px); overflow-wrap: anywhere; }
+
+.grades-semester-archive { display: grid; gap: 12px; margin-block: 18px 4px; }
+.grades-archive-toggle { width: 100%; justify-content: space-between; text-align: start; font-weight: 600; }
+.grade-distribution-button { min-height: 36px; margin: 8px; padding: 5px 9px; font-size: .75rem; }
+.grade-distribution-button svg { width: 16px; height: 16px; }
+.grade-distribution-chart { padding: 0; list-style: none; display: grid; gap: 12px; }
+.grade-distribution-chart li { display: grid; grid-template-columns: 2rem 1fr 3.5rem; gap: 10px; align-items: center; }
+.grade-distribution-chart strong { text-align: end; font-variant-numeric: tabular-nums; }
+.grade-distribution-track { height: 8px; border-radius: 6px; background: var(--mz-border-soft); overflow: hidden; }
+.grade-distribution-track span { display: block; height: 100%; background: var(--mz-muted); border-radius: inherit; }
+.grade-distribution-chart .your-grade .grade-distribution-track span { background: var(--mz-primary); }
+
+.settings-plan-sync { display: grid; justify-items: start; gap: 8px; padding: 0 0 8px; }
+.settings-plan-sync p { margin: 0; color: var(--mz-muted); font-size: .85rem; }

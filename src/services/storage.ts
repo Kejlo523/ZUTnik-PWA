@@ -4,6 +4,7 @@ import type {
   CreditSummary,
   ElsCard,
   FinanceSnapshot,
+  SemesterGrades,
   Grade,
   NewsItem,
   PlanResult,
@@ -242,10 +243,15 @@ export const cache = {
   loadCourseTests: (semId: string): { tests: CourseTest[]; missingScopes?: string[] } | null => loadC(ck('course_tests', semId), TTL_MS.courseTests),
   loadCourseTestsForce: (semId: string): { tests: CourseTest[]; missingScopes?: string[] } | null => loadCForce(ck('course_tests', semId)),
 
+  saveSemesterGrades: (scope: string, data: SemesterGrades) => saveC(ck('semester-grades', scope), data),
+  loadSemesterGrades: (scope: string): SemesterGrades | null => loadC(ck('semester-grades', scope), TTL_MS.grades),
+  loadSemesterGradesForce: (scope: string): SemesterGrades | null => loadCForce(ck('semester-grades', scope)),
+  loadSemesterGradesTimestamp: (scope: string): number => loadCTimestamp(ck('semester-grades', scope)),
+
   // Finance per study
-  saveFinance: (studyId: string, data: FinanceSnapshot) => saveC(ck('finance', studyId), data),
-  loadFinance: (studyId: string): FinanceSnapshot | null => loadC(ck('finance', studyId), TTL_MS.finance),
-  loadFinanceForce: (studyId: string): FinanceSnapshot | null => loadCForce(ck('finance', studyId)),
+  saveFinance: (studyId: string, data: FinanceSnapshot) => saveC(ck('finance-v2', studyId), data),
+  loadFinance: (studyId: string): FinanceSnapshot | null => loadC(ck('finance-v2', studyId), TTL_MS.finance),
+  loadFinanceForce: (studyId: string): FinanceSnapshot | null => loadCForce(ck('finance-v2', studyId)),
 
   // Info per study
   saveInfo: (studyId: string, data: { details: StudyDetails | null; history: StudyHistoryItem[]; els?: ElsCard | null; calendarEvents?: CalendarEvent[]; credits?: CreditSummary | null }) =>

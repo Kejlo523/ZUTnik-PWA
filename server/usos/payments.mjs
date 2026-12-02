@@ -9,3 +9,12 @@ export function fetchUserPayments(fetchJson, { token, secret }) {
     params: { fields: PAYMENT_FIELDS },
   });
 }
+
+export function fetchUserRemittances(fetchJson, { token, secret }) {
+  return fetchJson('services/payments/user_remittances', {
+    token,
+    secret,
+    tokenMode: 'required',
+    params: { fields: 'id|description|amount|remaining|date|currency|is_settled' },
+  });
+}

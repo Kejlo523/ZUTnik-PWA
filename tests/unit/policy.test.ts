@@ -15,6 +15,14 @@ describe('network policy', () => {
     expect(decideRefresh({ ...ledger, lastManual: options.now - 120_000 }, { ...options, manual: true }).allow).toBe(false);
     expect(decideRefresh({ ...ledger, lastManual: options.now - MANUAL_COOLDOWN }, { ...options, manual: true }).allow).toBe(true);
   });
+  it('allows a manual timetable retry after a failure and starts cooldown only on success', () => {
+    vi.useFakeTimers(); vi.setSystemTime(1_000_000);
+    expect(beginRefresh('retry-plan', 'plan', true, false, false).allow).toBe(true);
+    finishRefresh('retry-plan', 'plan', false, true);
+    expect(beginRefresh('retry-plan', 'plan', true, false, false).allow).toBe(true);
+    finishRefresh('retry-plan', 'plan', true, true);
+    expect(beginRefresh('retry-plan', 'plan', true, false, false).reason).toBe('cooldown');
+  });
   it('uses fresh cache and backs off failures', () => {
     expect(decideRefresh(ledger, { ...options, fresh: true }).reason).toBe('fresh');
     expect(decideRefresh({ ...ledger, retryAt: options.now + 1 }, options).reason).toBe('backoff');

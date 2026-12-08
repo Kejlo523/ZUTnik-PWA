@@ -1,4 +1,5 @@
 import type { DrawerScreenKey } from '../app/viewTypes';
+import { isAlbumNumber } from './timetable';
 export interface HomeTile {
   id: string; title: string; description: string; icon: string;
   action: DrawerScreenKey | 'search' | 'url'; value?: string; color?: string; wide?: boolean;
@@ -29,4 +30,21 @@ export function loadHomeTiles(userId: string): HomeTile[] {
     const stored = JSON.parse(localStorage.getItem(`zutnik_home:${userId}`) || 'null');
     return validHomeTiles(stored) ? stored : defaults;
   } catch { return defaults; }
+}
+
+export function toggleAlbumShortcut(userId: string, album: string, title: string) {
+  if (!userId || !isAlbumNumber(album)) return null;
+  const tiles = loadHomeTiles(userId);
+  const matches = (tile: HomeTile) => tile.action === 'search' && tile.value?.trim() === album;
+  const existing = tiles.some(matches);
+  const next = existing ? tiles.filter((tile) => !matches(tile)) : [
+    ...tiles, { id: crypto.randomUUID(), title, description: '', icon: 'search', action: 'search', value: album },
+  ];
+  if (!validHomeTiles(next)) return null;
+  try {
+    localStorage.setItem(`zutnik_home:${userId}`, JSON.stringify(next));
+    return next;
+  } catch {
+    return null;
+  }
 }

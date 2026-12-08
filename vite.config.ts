@@ -35,7 +35,7 @@ export default defineConfig({
         cleanupOutdatedCaches: true,
         importScripts: [withBase('sw-cleanup.js')],
         navigateFallback: withBase('index.html'),
-        navigateFallbackDenylist: [/\/api\//, /\/stats\/?$/],
+        navigateFallbackDenylist: [/\/api\//, /\/stats\/?$/, /\/privacy-policy-pwa\.html$/],
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         runtimeCaching: [
           { urlPattern: /\/api\//, handler: 'NetworkOnly', method: 'GET' },

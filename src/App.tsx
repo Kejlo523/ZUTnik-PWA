@@ -6,7 +6,7 @@ import { useScreenMotion } from './hooks/useScreenMotion';
 import { usePwaInstall } from './hooks/usePwaInstall';
 import { beginRefresh, finishRefresh, type ResourceModule } from './services/refreshPolicy';
 import { removeResources, readResource, saveResource } from './services/offlineStore';
-import { clearTimetableAccount, fullTimetableRemaining, isTimetableViewArchived } from './services/timetable';
+import { clearTimetableAccount, fullTimetableRemaining, isAlbumNumber, isTimetableViewArchived } from './services/timetable';
 import { filterTimetable } from './services/timetablePages';
 import type {
   CalendarEvent,
@@ -769,6 +769,12 @@ function App() {
     return () => { cancelled = true; };
   }, [currentPlanAlbum, loadPersistedPlanHiddenSubjects, setPlanHiddenSubjectsForAlbum]);
 
+  const clearPlanSearchSuggestions = useCallback(() => {
+    ++suggestionSequence.current;
+    setPlanSearchSuggestions([]);
+    setPlanSearchLoading(false);
+  }, []);
+
   // Ignore out-of-order autocomplete responses.
   const fetchPlanSearchSuggestions = useCallback(async (category: string, query: string) => {
     const request = ++suggestionSequence.current;
@@ -842,9 +848,11 @@ function App() {
   ]);
 
   const applyPlanSearch = useCallback((category: string, query: string) => {
-    const value = query.trim(); if (!session || !value || !['teacher', 'group', 'room', 'subject'].includes(category)) return;
+    const value = query.trim();
+    if (!session || !value || !['album', 'teacher', 'group', 'room', 'subject'].includes(category)) return;
+    if (category === 'album' && !isAlbumNumber(value)) return;
     setSelectedPlanEvent(null); setPlanMoreMenuOpen(false); setPlanFiltersOpen(false);
-    if (!/\\[[^\\[\\]]+\\]$/.test(value)) {
+    if (category !== 'album' && !/\[[^[\]]+\]$/.test(value)) {
       setPlanSearchSeed({ category, query: value });
       setPlanSearchOpen(true);
       void fetchPlanSearchSuggestions(category, value);
@@ -1357,7 +1365,7 @@ function App() {
       ?? studies[0]?.label
       ?? '';
     return <HomeScreen key={session?.userId} session={session} studyLabel={activeStudyLabel} t={t} openScreen={openScreen}
-      onSearch={(query) => { openScreen('plan'); applyPlanSearch('teacher', query); }} />;
+      onSearch={(query) => { openScreen('plan'); applyPlanSearch(isAlbumNumber(query) ? 'album' : 'teacher', query); }} />;
   }
 
   const navigatePlan = (date: string) => setPlanDate(date);
@@ -1481,14 +1489,15 @@ function App() {
     if (screen !== 'plan' || !planSearchOpen) return null;
     return (
       <PlanSearchSheet
-        planSearchOpen={planSearchOpen}
+        account={session?.userId ?? ''}
+        onToast={showToast}
         initialSearch={planSearchSeed}
         planSearchCat={planSearchCat}
         setPlanSearchCat={setPlanSearchCat}
         planSearchQ={planSearchQ}
         setPlanSearchQ={setPlanSearchQ}
         planSearchSuggestions={planSearchSuggestions}
-        setPlanSearchSuggestions={setPlanSearchSuggestions}
+        clearSuggestions={clearPlanSearchSuggestions}
         planSearchLoading={planSearchLoading}
         planSearchDebounceRef={planSearchDebounceRef}
         fetchPlanSearchSuggestions={fetchPlanSearchSuggestions}
@@ -1549,6 +1558,7 @@ function App() {
         onClick: () => {
           setPlanMoreMenuOpen(false);
           setPlanFiltersOpen(false);
+          clearPlanSearchSuggestions();
           setPlanSearchSeed(undefined);
           setPlanSearchOpen((p) => !p);
         },

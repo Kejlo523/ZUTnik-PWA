@@ -492,6 +492,7 @@ details[open] > summary svg { transform: rotate(90deg); }
 .sheet-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 16px 8px 20px; }
 .sheet-content { padding: 8px 20px 24px; }
 .sheet-actions, .search-actions { display: flex; gap: 10px; justify-content: flex-end; margin-top: 20px; }
+.search-actions { flex-wrap: wrap; }
 .event-sheet-overlay { position: fixed; inset: 0; background: #0007; z-index: 60; display: flex; align-items: flex-end; justify-content: center; }
 .event-sheet { background: var(--mz-card); border: 1px solid var(--mz-border-soft); border-radius: 12px 12px 0 0; width: 100%; max-width: 560px; padding: 12px 20px calc(24px + env(safe-area-inset-bottom)); max-height: 90dvh; overflow-y: auto; overscroll-behavior: contain; }
 .event-sheet-handle { width: 34px; height: 4px; background: var(--mz-border); margin: 0 auto 20px; border-radius: 2px; }

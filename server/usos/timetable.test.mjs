@@ -64,3 +64,26 @@ test('passes clipped week length, and retries transient failures on manual reque
   assert.equal(calls, 2);
   await assert.rejects(gateway.week(credentials, { ...window, days: 8 }), /długość zakresu/);
 });
+
+test('sends an album search to Plan ZUT and keeps the entered digits', async () => {
+  let calls = 0;
+  const gateway = createTimetableGateway(() => assert.fail('Album search must not call USOS'), {
+    spacing: 0,
+    fetchAlbumTimetable: async (params) => {
+      calls++;
+      assert.deepEqual(params, { kind: 'apiwi', album: '0012345', start: '2026-10-05', end: '2026-10-12' });
+      return [[], { id: 'class-1', start: '2026-10-05 10:15:00', end: '2026-10-05 11:45:00',
+        subject: 'Statystyka', nazwisko: 'Jan Nowak', lesson_form_short: 'W', group_name: 'WI1', room: '216' }];
+    },
+  });
+  const payload = { category: 'album', query: '0012345', start: '2026-10-05' };
+  const [event] = await gateway.week(credentials, payload);
+  assert.equal(event.start, '2026-10-05T10:15:00');
+  assert.equal(event.subject, 'Statystyka');
+  assert.equal(event.worker, 'Jan Nowak');
+  assert.equal(event.lessonFormShort, 'W');
+  assert.equal(event.groupName, 'WI1');
+  assert.deepEqual(await gateway.week(credentials, payload), [event]);
+  await assert.rejects(gateway.week(credentials, { ...payload, query: 'abc' }), /numer albumu/);
+  assert.equal(calls, 1);
+});

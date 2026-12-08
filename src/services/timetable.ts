@@ -14,6 +14,10 @@ const inflight = new Map<string, Promise<unknown>>();
 const fullSyncs = new Map<string, Promise<PlanWindowData>>();
 const generations = new Map<string, number>();
 const SIX_HOURS = 6 * 3_600_000;
+
+export function isAlbumNumber(query: string) {
+  return /^[0-9]{1,12}$/.test(query.trim());
+}
 const SEVEN_DAYS = 7 * 86_400_000;
 export function shiftDay(day: string, count: number): string {
   const date = new Date(`${day}T12:00:00Z`); date.setUTCDate(date.getUTCDate() + count); return date.toISOString().slice(0, 10);

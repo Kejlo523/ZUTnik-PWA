@@ -73,7 +73,7 @@ test('keeps ungraded current enrolments and an expandable previous semester offl
   await expect(page.locator('#grades-archive')).toContainText('3.5');
 });
 
-test('full sync can be retried after failure and album search is absent', async ({ page }) => {
+test('full sync can be retried after failure', async ({ page }) => {
   await fixture(page);
   let attempts = 0;
   await page.route('**/api/usos/timetable/catalog', (route) => {
@@ -91,9 +91,44 @@ test('full sync can be retried after failure and album search is absent', async 
   await expect(page.locator('.toast')).toContainText('Pełna synchronizacja będzie dostępna');
   expect(attempts).toBe(2);
 
-  await page.locator('.primary-navigation').getByRole('button', { name: 'Plan', exact: true }).click();
+});
+
+test('album is first and can be saved and opened without suggestions', async ({ page }) => {
+  const requests = await fixture(page);
+  const albumWeeks: string[] = [];
+  await page.route('**/api/usos/timetable/week', (route) => {
+    const { category, query } = route.request().postDataJSON();
+    if (category === 'album' && query) albumWeeks.push(query);
+    return route.fallback();
+  });
+  await page.goto('');
+  const nav = page.locator('.primary-navigation');
+  await nav.getByRole('button', { name: 'Plan', exact: true }).click();
   await page.getByRole('button', { name: 'Szukaj w planie', exact: true }).click();
-  const categories = page.getByRole('dialog').locator('option');
-  await expect(categories).toHaveCount(4);
-  expect(await categories.evaluateAll((options) => options.map((option) => (option as HTMLOptionElement).value))).not.toContain('album');
+  const dialog = page.getByRole('dialog', { name: 'Szukaj w planie' });
+  await expect(dialog.locator('option').first()).toHaveAttribute('value', 'album');
+  await expect(dialog.getByLabel('Kategoria')).toHaveValue('album');
+  const save = dialog.getByRole('button', { name: 'Zapisz skrót', exact: true });
+  await expect(save).toBeDisabled();
+  await dialog.getByRole('textbox', { name: 'Numer albumu' }).fill('0012345');
+  await expect(save).toBeEnabled();
+  await save.click();
+  await expect(dialog.getByRole('button', { name: 'Usuń skrót', exact: true })).toBeVisible();
+  expect(albumWeeks).toEqual([]);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+
+  await nav.getByRole('button', { name: 'Start', exact: true }).click();
+  await page.reload();
+  await page.getByRole('button', { name: 'Numer albumu 0012345', exact: true }).click();
+  await expect.poll(() => albumWeeks[0]).toBe('0012345');
+  await expect(page.getByRole('dialog', { name: 'Szukaj w planie' })).toHaveCount(0);
+  await expect(page.locator('.plan-filter-chip-label')).toHaveText('0012345');
+
+  await page.getByRole('button', { name: 'Szukaj w planie', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Usuń skrót', exact: true }).click();
+  await expect(dialog.getByRole('button', { name: 'Zapisz skrót', exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Szukaj', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(requests.some((path) => path.endsWith('/timetable/suggest'))).toBe(false);
 });

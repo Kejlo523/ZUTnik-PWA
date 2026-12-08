@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 export const ACTIVITY_FIELDS = 'type|start_time|end_time|name|course_id|course_name|classtype_id|classtype_name|group_number|unit_id|building_name|room_number|frequency';
 const GROUP_FIELDS = 'course_unit_id|group_number|class_type|class_type_id|course_name|lecturers|term_id';
 const HOUR = 3_600_000;
+const ALBUM_SOURCE = 'plan-zut/album';
 const localized = (value) => typeof value === 'string' ? value : value?.pl || value?.en || '';
 const termRows = (value) => Object.entries(value || {}).map(([id, row]) => ({ ...row, id: row?.id || id }));
 const failure = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -50,7 +51,31 @@ export function mapCatalog(body) {
   })).filter((term) => /^\d{4}-\d{2}-\d{2}$/.test(term.start) && /^\d{4}-\d{2}-\d{2}$/.test(term.end));
 }
 
-export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 500 } = {}) {
+function mapAlbumActivities(rows) {
+  if (!Array.isArray(rows)) throw failure('Nieprawidłowa odpowiedź planu ZUT.', 502);
+  const events = new Map();
+  for (const row of rows) {
+    // The ZUT API can prepend an empty array to its result.
+    if (Array.isArray(row) && row.length === 0) continue;
+    const start = String(row?.start ?? '').replace(' ', 'T');
+    const end = String(row?.end ?? '').replace(' ', 'T');
+    if (!Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) || Date.parse(end) <= Date.parse(start)) {
+      throw failure('Nieprawidłowe daty zajęć w planie ZUT.', 502);
+    }
+    const text = (key) => String(row[key] ?? '').trim();
+    const sourceId = JSON.stringify([row.id, start, end, row.subject, row.title, row.room, row.group_name]);
+    events.set(sourceId, {
+      sourceId, start, end, title: text('title'), subject: text('subject'), description: text('description'),
+      worker: text('worker') || text('nazwisko'), workerTitle: text('worker_title'),
+      lessonForm: text('lesson_form'), lessonFormShort: text('lesson_form_short'),
+      groupName: text('group_name'), tokName: text('tok_name'), room: text('room'),
+      lessonStatus: text('lesson_status') || text('status_item'), lessonStatusShort: text('lesson_status_short'),
+    });
+  }
+  return [...events.values()];
+}
+
+export function createTimetableGateway(fetchUsos, { fetchAlbumTimetable, now = Date.now, spacing = 500 } = {}) {
   const entries = new Map();
   const requests = new Map();
   let queue = Promise.resolve();
@@ -71,7 +96,9 @@ export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 50
       if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
       previousStart = now();
       try {
-        const data = await fetchUsos(endpoint, { ...credentials, params, force, retryTransient: force });
+        const data = endpoint === ALBUM_SOURCE
+          ? mapAlbumActivities(await fetchAlbumTimetable(params))
+          : await fetchUsos(endpoint, { ...credentials, params, force, retryTransient: force });
         entries.delete(key); entries.set(key, { data, ts: now() });
         while (entries.size > 1500) entries.delete(entries.keys().next().value);
         return data;
@@ -97,6 +124,11 @@ export function createTimetableGateway(fetchUsos, { now = Date.now, spacing = 50
     query = String(query || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(start) || !Number.isFinite(Date.parse(start))) throw failure('Nieprawidłowa data planu.');
     if (!Number.isInteger(days) || days < 1 || days > 7) throw failure('Nieprawidłowa długość zakresu planu.');
+    if (category === 'album' && query) {
+      if (!/^[0-9]{1,12}$/.test(query)) throw failure('Niepoprawny numer albumu.');
+      const end = new Date(Date.parse(start) + days * 86_400_000).toISOString().slice(0, 10);
+      return read(credentials, ALBUM_SOURCE, { kind: 'apiwi', album: query, start, end }, 6 * HOUR, force === true);
+    }
     const params = { start, days: String(days), fields: ACTIVITY_FIELDS };
     let endpoint = 'services/tt/student';
     if (query.trim()) {

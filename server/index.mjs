@@ -611,7 +611,19 @@ function fetchUsosJson(endpoint, options = {}) {
   assertUsosConfigured();
   return usosReads.read(endpoint, { ...options, force: options.force ?? refreshContext.getStore()?.force ?? false });
 }
-const timetableGateway = createTimetableGateway(fetchUsosJson);
+const timetableGateway = createTimetableGateway(fetchUsosJson, {
+  async fetchAlbumTimetable(params) {
+    try {
+      const url = new URL(PLAN_STUDENT_BASE);
+      url.search = new URLSearchParams(params).toString();
+      const response = await fetchWithTimeout(url, { headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error();
+      return await passthroughJson(response);
+    } catch {
+      throw Object.assign(new Error('Nie udało się pobrać planu z plan.zut.edu.pl.'), { status: 502 });
+    }
+  },
+});
 for (const action of ['week', 'catalog', 'group', 'suggest']) {
   app.post(`/api/usos/timetable/${action}`, async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');

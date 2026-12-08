@@ -77,7 +77,11 @@ for (const viewport of [{ name: 'narrow', width: 320, height: 640 }, { name: 'ph
     await expect(page.locator('.about-logo-img')).toHaveCSS('width', '96px');
     await expect(page.getByRole('button', { name: 'Udostępnij', exact: true })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Kod źródłowy' })).toHaveAttribute('href', 'https://github.com/Kejlo523/ZUTnik');
-    await expect(page.getByRole('link', { name: 'Polityka prywatności' })).toHaveAttribute('href', 'https://zutnik.endozero.pl/privacy_policy.html');
+    const privacyLink = page.getByRole('link', { name: 'Polityka prywatności' });
+    await expect(privacyLink).toHaveAttribute('href', '/v2/privacy-policy-pwa.html');
+    const policy = await page.request.get(new URL((await privacyLink.getAttribute('href'))!, page.url()).href);
+    expect(policy.ok()).toBe(true);
+    expect(await policy.text()).toContain('Polityka prywatności ZUTnika PWA');
     await page.screenshot({ animations: 'disabled', path: `test-results/parity-${viewport.name}-about.png` });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     expect(errors).toEqual([]);

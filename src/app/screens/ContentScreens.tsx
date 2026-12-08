@@ -655,7 +655,7 @@ export function AboutScreen({ canOfferInstall, handleInstallPwa, installBusy, in
   const links = [
     { href: PROJECT_URL, icon: 'info', title: t('about.projectSite') },
     { href: 'https://endozero.pl', icon: 'user', title: t('about.authorSite') },
-    { href: PROJECT_URL + '/privacy_policy.html', icon: 'lock', title: t('about.privacyPolicy') },
+    { href: `${import.meta.env.BASE_URL}privacy-policy-pwa.html`, icon: 'lock', title: t('about.privacyPolicy') },
     { href: 'mailto:kejlo@endozero.pl', icon: 'mail', title: 'kejlo@endozero.pl' },
   ];
   return <section className="screen about-screen">
